@@ -1639,15 +1639,16 @@ func (m *Model) previewImageCmd(msg store.Message) tea.Cmd {
 		if !IsImageAttachment(f) {
 			continue
 		}
-		dlURL := f.Thumb360
+		dlURL := BestImageDownloadURL(f)
 		if dlURL == "" {
-			dlURL = f.URLPrivate
-		}
-		if dlURL == "" {
-			dlURL = f.URLPrivateDownload
+			continue
 		}
 		teamID := m.activeChan.TeamID
 		name := f.Name
+		fname := filepath.Base(f.Name)
+		if f.ID != "" {
+			fname = f.ID + "-" + fname
+		}
 		cols := m.width - 14
 		if cols > 64 {
 			cols = 64
@@ -1667,7 +1668,7 @@ func (m *Model) previewImageCmd(msg store.Message) tea.Cmd {
 			if err := m.client.Call(m.ctx, "download", rpc.DownloadParams{
 				TeamID:   teamID,
 				URL:      dlURL,
-				Filename: name,
+				Filename: fname,
 			}, &res); err != nil {
 				return kittyPreviewMsg{err: err}
 			}
@@ -1698,31 +1699,39 @@ func (m *Model) selectedMessage() *store.Message {
 }
 
 func (m *Model) openSelectedMediaCmd(msg store.Message) tea.Cmd {
-	links := ExtractLinks(msg.Text)
-	if len(links) > 0 {
-		return func() tea.Msg {
-			err := rex.Open(links[0])
-			return actionResultMsg{status: "Opened " + links[0], err: err}
-		}
-	}
 	if len(msg.Files) > 0 && m.activeChan != nil {
 		f := msg.Files[0]
 		dlURL := f.URLPrivateDownload
 		if dlURL == "" {
 			dlURL = f.URLPrivate
 		}
-		teamID := m.activeChan.TeamID
-		return func() tea.Msg {
-			var res rpc.DownloadResult
-			if err := m.client.Call(m.ctx, "download", rpc.DownloadParams{
-				TeamID:   teamID,
-				URL:      dlURL,
-				Filename: f.Name,
-			}, &res); err != nil {
-				return actionResultMsg{err: err}
+		if dlURL != "" {
+			teamID := m.activeChan.TeamID
+			fname := filepath.Base(f.Name)
+			if f.ID != "" {
+				fname = "full-" + f.ID + "-" + fname
 			}
-			err := rex.Open(res.Path)
-			return actionResultMsg{status: "Opened attachment " + f.Name, err: err}
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(m.ctx, 60*time.Second)
+				defer cancel()
+				var res rpc.DownloadResult
+				if err := m.client.Call(ctx, "download", rpc.DownloadParams{
+					TeamID:   teamID,
+					URL:      dlURL,
+					Filename: fname,
+				}, &res); err != nil {
+					return actionResultMsg{err: err}
+				}
+				err := rex.Open(res.Path)
+				return actionResultMsg{status: "Opened " + f.Name + " (" + res.Path + ")", err: err}
+			}
+		}
+	}
+	links := ExtractLinks(msg.Text)
+	if len(links) > 0 {
+		return func() tea.Msg {
+			err := rex.Open(links[0])
+			return actionResultMsg{status: "Opened " + links[0], err: err}
 		}
 	}
 	return func() tea.Msg {
