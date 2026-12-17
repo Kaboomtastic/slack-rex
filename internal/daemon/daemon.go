@@ -250,6 +250,18 @@ func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
 		_ = d.store.UpsertWorkspace(boot.Workspace)
 	}
 	if len(boot.Channels) > 0 {
+		// Merge any locally muted channels from config.json so mutes never vanish across restarts.
+		d.mu.RLock()
+		localMuted := make(map[string]bool, len(d.cfg.MutedChannels))
+		for _, id := range d.cfg.MutedChannels {
+			localMuted[id] = true
+		}
+		d.mu.RUnlock()
+		for i := range boot.Channels {
+			if localMuted[boot.Channels[i].ID] {
+				boot.Channels[i].IsMuted = true
+			}
+		}
 		_ = d.store.UpsertChannels(boot.Channels)
 	}
 
@@ -862,12 +874,35 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err := d.store.SetChannelMuted(ch.TeamID, ch.ID, p.Muted); err != nil {
 			return nil, err
 		}
+		// Persist local mute preference in config.json as well so restarts never drop mutes.
+		d.mu.Lock()
+		nextList := make([]string, 0, len(d.cfg.MutedChannels)+1)
+		seen := false
+		for _, id := range d.cfg.MutedChannels {
+			if id == ch.ID {
+				seen = true
+				if !p.Muted {
+					continue
+				}
+			}
+			nextList = append(nextList, id)
+		}
+		if p.Muted && !seen {
+			nextList = append(nextList, ch.ID)
+		}
+		d.cfg.MutedChannels = nextList
+		cfgCopy := d.cfg
+		d.mu.Unlock()
+		_ = config.Save(d.paths.ConfigPath, cfgCopy)
+
 		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
 		if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
 			go func() {
 				mctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = rt.client.SetChannelMuted(mctx, ch.ID, p.Muted)
+				if merr := rt.client.SetChannelMuted(mctx, ch.ID, p.Muted); merr != nil {
+					log.Printf("daemon: sync mute %s to Slack failed: %v", ch.ID, merr)
+				}
 			}()
 		}
 		return map[string]any{"channel_id": ch.ID, "muted": p.Muted}, nil
