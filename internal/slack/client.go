@@ -475,6 +475,10 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 					StatusText  string `json:"status_text"`
 					StatusEmoji string `json:"status_emoji"`
 					Image72     string `json:"image_72"`
+					Image48     string `json:"image_48"`
+					Image32     string `json:"image_32"`
+					Image192    string `json:"image_192"`
+					Image24     string `json:"image_24"`
 				} `json:"profile"`
 			} `json:"members"`
 			ResponseMetadata struct {
@@ -489,6 +493,7 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 			if realName == "" {
 				realName = m.Profile.RealName
 			}
+			avatarURL := firstNonEmpty(m.Profile.Image72, m.Profile.Image48, m.Profile.Image192, m.Profile.Image32, m.Profile.Image24)
 			all = append(all, store.User{
 				TeamID:      c.teamID,
 				ID:          m.ID,
@@ -498,7 +503,7 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 				Title:       m.Profile.Title,
 				StatusText:  m.Profile.StatusText,
 				StatusEmoji: m.Profile.StatusEmoji,
-				AvatarURL:   m.Profile.Image72,
+				AvatarURL:   avatarURL,
 				IsBot:       m.IsBot,
 				Deleted:     m.Deleted,
 			})
@@ -511,16 +516,43 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 	return all, nil
 }
 
+type rawIcons struct {
+	Image72 string `json:"image_72"`
+	Image64 string `json:"image_64"`
+	Image48 string `json:"image_48"`
+	Image36 string `json:"image_36"`
+	Image32 string `json:"image_32"`
+	Emoji   string `json:"emoji"`
+}
+
+func (ic *rawIcons) bestURL() string {
+	if ic == nil {
+		return ""
+	}
+	return firstNonEmpty(ic.Image72, ic.Image64, ic.Image48, ic.Image36, ic.Image32)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 type rawMessage struct {
-	Type       string `json:"type"`
-	Subtype    string `json:"subtype"`
-	TS         string `json:"ts"`
-	ThreadTS   string `json:"thread_ts"`
-	User       string `json:"user"`
-	BotID      string `json:"bot_id"`
-	Username   string `json:"username"`
+	Type       string    `json:"type"`
+	Subtype    string    `json:"subtype"`
+	TS         string    `json:"ts"`
+	ThreadTS   string    `json:"thread_ts"`
+	User       string    `json:"user"`
+	BotID      string    `json:"bot_id"`
+	Username   string    `json:"username"`
+	Icons      *rawIcons `json:"icons"`
 	BotProfile *struct {
-		Name string `json:"name"`
+		Name  string    `json:"name"`
+		Icons *rawIcons `json:"icons"`
 	} `json:"bot_profile"`
 	Text        string `json:"text"`
 	ReplyCount  int    `json:"reply_count"`
@@ -543,6 +575,10 @@ func convertRawMessage(teamID, channelID string, rm rawMessage) store.Message {
 	if username == "" && rm.BotProfile != nil && rm.BotProfile.Name != "" {
 		username = rm.BotProfile.Name
 	}
+	avatarURL := rm.Icons.bestURL()
+	if avatarURL == "" && rm.BotProfile != nil {
+		avatarURL = rm.BotProfile.Icons.bestURL()
+	}
 	return store.Message{
 		TeamID:      teamID,
 		ChannelID:   channelID,
@@ -551,6 +587,7 @@ func convertRawMessage(teamID, channelID string, rm rawMessage) store.Message {
 		UserID:      rm.User,
 		BotID:       rm.BotID,
 		Username:    username,
+		AvatarURL:   avatarURL,
 		Text:        rm.Text,
 		Subtype:     rm.Subtype,
 		EditedTS:    editedTS,
@@ -819,7 +856,17 @@ func (c *Client) UploadFile(ctx context.Context, channelID, threadTS, filePath, 
 	return urlResp.FileID, nil
 }
 
-// DownloadFile downloads a private Slack file URL to destPath using the session credentials.
+func isSlackAuthHost(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "slack.com" || strings.HasSuffix(host, ".slack.com")
+}
+
+// DownloadFile downloads a Slack file or public CDN image URL to destPath.
+// Session credentials are sent only to *.slack.com hosts.
 func (c *Client) DownloadFile(ctx context.Context, rawURL, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 		return err
@@ -828,7 +875,11 @@ func (c *Client) DownloadFile(ctx context.Context, rawURL, destPath string) erro
 	if err != nil {
 		return err
 	}
-	c.applyHeaders(req)
+	if isSlackAuthHost(rawURL) {
+		c.applyHeaders(req)
+	} else {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Slack/4.41.0 Chrome/130.0.0.0 Safari/537.36")
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err

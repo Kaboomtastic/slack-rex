@@ -103,3 +103,61 @@ func TestClientEndpointsAndAuthHeaders(t *testing.T) {
 		t.Fatalf("expected ErrAuthExpired, got %v", err)
 	}
 }
+
+func TestBotAvatarExtractionAndDownloadAuthScoping(t *testing.T) {
+	// Bot profile icon extraction.
+	var botRaw rawMessage
+	if err := json.Unmarshal([]byte(`{
+		"ts": "1700.1",
+		"bot_id": "B1",
+		"text": "PR opened",
+		"bot_profile": {
+			"name": "GitHub",
+			"icons": {"image_72": "https://avatars.slack-edge.com/github_72.png"}
+		}
+	}`), &botRaw); err != nil {
+		t.Fatalf("unmarshal botRaw: %v", err)
+	}
+	botMsg := convertRawMessage("T1", "C1", botRaw)
+	if botMsg.Username != "GitHub" || botMsg.AvatarURL != "https://avatars.slack-edge.com/github_72.png" {
+		t.Fatalf("unexpected botMsg: %+v", botMsg)
+	}
+
+	// Message-level icons override bot_profile.icons.
+	var hookRaw rawMessage
+	if err := json.Unmarshal([]byte(`{
+		"ts": "1700.2",
+		"username": "DeployBot",
+		"icons": {"image_64": "https://avatars.slack-edge.com/deploy_64.png"},
+		"bot_profile": {"icons": {"image_72": "https://avatars.slack-edge.com/fallback_72.png"}}
+	}`), &hookRaw); err != nil {
+		t.Fatalf("unmarshal hookRaw: %v", err)
+	}
+	hookMsg := convertRawMessage("T1", "C1", hookRaw)
+	if hookMsg.AvatarURL != "https://avatars.slack-edge.com/deploy_64.png" {
+		t.Fatalf("expected message-level icon override, got %q", hookMsg.AvatarURL)
+	}
+
+	// DownloadFile must only send Slack credentials to *.slack.com hosts.
+	var seenAuth map[string]bool = make(map[string]bool)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth[r.Host] = r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != ""
+		_, _ = w.Write([]byte("ok"))
+	})
+	cl := NewClient("T1", "xoxc-secret", "xoxd-secret")
+	cl.SetHTTPClient(&http.Client{Transport: handlerRoundTripper{h: h}})
+
+	dir := t.TempDir()
+	if err := cl.DownloadFile(context.Background(), "https://files.slack.com/files-pri/T1/img.png", filepath.Join(dir, "pri.png")); err != nil {
+		t.Fatalf("DownloadFile slack.com: %v", err)
+	}
+	if err := cl.DownloadFile(context.Background(), "https://avatars.slack-edge.com/avatar.png", filepath.Join(dir, "av.png")); err != nil {
+		t.Fatalf("DownloadFile cdn: %v", err)
+	}
+	if !seenAuth["files.slack.com"] {
+		t.Fatalf("expected auth headers for files.slack.com")
+	}
+	if seenAuth["avatars.slack-edge.com"] {
+		t.Fatalf("must NOT send Slack auth headers to external CDN avatars.slack-edge.com")
+	}
+}

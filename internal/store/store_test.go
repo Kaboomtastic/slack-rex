@@ -84,3 +84,49 @@ func TestStoreInboxSearchAndDrafts(t *testing.T) {
 		t.Fatalf("ListDrafts: %+v err=%v", drafts, err)
 	}
 }
+
+func TestMessageAvatarURLPersistenceAndFallback(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "avatars.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertUsers([]User{
+		{TeamID: "T1", ID: "U1", Name: "alice", DisplayName: "Alice", AvatarURL: "https://avatars.slack-edge.com/alice_72.png"},
+	}); err != nil {
+		t.Fatalf("UpsertUsers: %v", err)
+	}
+
+	// Human message inherits users.avatar_url on read.
+	if err := st.UpsertMessage(Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700000100.000100",
+		UserID: "U1", Text: "hello",
+	}); err != nil {
+		t.Fatalf("UpsertMessage human: %v", err)
+	}
+	// Bot/app message keeps its own avatar_url (even across updates with empty avatar_url).
+	if err := st.UpsertMessage(Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700000200.000100",
+		BotID: "B1", Username: "GitHub", AvatarURL: "https://avatars.slack-edge.com/github_72.png", Text: "PR merged",
+	}); err != nil {
+		t.Fatalf("UpsertMessage bot: %v", err)
+	}
+	if err := st.UpsertMessage(Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700000200.000100",
+		BotID: "B1", Username: "GitHub", Text: "PR merged (edited)",
+	}); err != nil {
+		t.Fatalf("UpsertMessage bot update: %v", err)
+	}
+
+	msgs, err := st.ListMessages("T1", "C1", 10)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("ListMessages: %+v err=%v", msgs, err)
+	}
+	if msgs[0].AvatarURL != "https://avatars.slack-edge.com/alice_72.png" {
+		t.Fatalf("human message AvatarURL = %q, want alice_72.png", msgs[0].AvatarURL)
+	}
+	if msgs[1].AvatarURL != "https://avatars.slack-edge.com/github_72.png" {
+		t.Fatalf("bot message AvatarURL = %q, want github_72.png", msgs[1].AvatarURL)
+	}
+}

@@ -125,7 +125,18 @@ type (
 		grid  string
 		err   error
 	}
+	avatarReadyMsg struct {
+		url string
+		img image.Image
+		err error
+	}
 )
+
+type avatarState struct {
+	img     image.Image
+	loading bool
+	err     error
+}
 
 type inlineImageState struct {
 	key     string
@@ -147,6 +158,7 @@ type msgLineMeta struct {
 	msgIdx       int
 	isThreadHint bool
 	isDivider    bool
+	avatarURL    string
 	imgKey       string
 	imgRow       int
 	imgCols      int
@@ -219,6 +231,7 @@ type Model struct {
 	pendingFiles         []string
 
 	inlineImages    map[string]*inlineImageState
+	avatars         map[string]*avatarState
 	emojiImgLoading map[string]bool
 	nextImageID     uint32
 	refreshedChans  map[string]bool
@@ -312,8 +325,9 @@ func NewModel(opts Options) *Model {
 		userByID:        make(map[string]store.User),
 		draftsByKey:     make(map[string]store.Draft),
 		inlineImages:    make(map[string]*inlineImageState),
+		avatars:         make(map[string]*avatarState),
 		emojiImgLoading: make(map[string]bool),
-		nextImageID:     100,
+		nextImageID:     10000,
 		refreshedChans:  make(map[string]bool),
 		timelineScroll:  -1,
 		threadScroll:    -1,
@@ -693,6 +707,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rebuildSidebarRows()
 		m.msgCacheRev++
 		m.syncOSCStatus()
+		if m.statusLine == "Connecting to slack-rex daemon…" {
+			m.statusLine = ""
+		}
 
 		var cmds []tea.Cmd
 		if escCmd := m.flushESCCmd(); escCmd != nil {
@@ -717,6 +734,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loadDraftIntoComposer()
 				cmds = append(cmds, m.loadMessagesCmd(c.TeamID, c.ID, false))
 				return m, tea.Batch(cmds...)
+			}
+		}
+		if m.activeChan != nil && len(m.messages) > 0 {
+			if avCmd := m.queueAvatarsCmd(m.activeChan.TeamID, m.messages); avCmd != nil {
+				cmds = append(cmds, avCmd)
 			}
 		}
 		m.statusLine = ""
@@ -751,6 +773,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if imgCmd := m.queueInlineImagesCmd(ch.TeamID, m.messages); imgCmd != nil {
 			cmds = append(cmds, imgCmd)
+		}
+		if avCmd := m.queueAvatarsCmd(ch.TeamID, m.messages); avCmd != nil {
+			cmds = append(cmds, avCmd)
 		}
 		if emoCmd := m.queueMessageCustomEmojisCmd(ch.TeamID, m.messages); emoCmd != nil {
 			cmds = append(cmds, emoCmd)
@@ -788,6 +813,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if imgCmd := m.queueInlineImagesCmd(msg.channel.TeamID, m.threadMsgs); imgCmd != nil {
 			tCmds = append(tCmds, imgCmd)
+		}
+		if avCmd := m.queueAvatarsCmd(msg.channel.TeamID, m.threadMsgs); avCmd != nil {
+			tCmds = append(tCmds, avCmd)
 		}
 		if emoCmd := m.queueMessageCustomEmojisCmd(msg.channel.TeamID, m.threadMsgs); emoCmd != nil {
 			tCmds = append(tCmds, emoCmd)
@@ -882,6 +910,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.msgCacheRev++
 			return m, tea.Raw(msg.txSeq)
 		}
+		return m, nil
+
+	case avatarReadyMsg:
+		st := m.avatars[msg.url]
+		if st == nil {
+			st = &avatarState{}
+			m.avatars[msg.url] = st
+		}
+		st.loading = false
+		if msg.err != nil {
+			st.err = msg.err
+			// Collapse the reserved 3-col avatar slot cleanly on download/decode failure.
+			m.msgCacheRev++
+			return m, nil
+		}
+		st.img = msg.img
+		st.err = nil
 		return m, nil
 
 	case daemonEventMsg:
@@ -2352,6 +2397,65 @@ func inlineImageKey(f store.FileAttachment) string {
 	return BestImageDownloadURL(f)
 }
 
+func (m *Model) messageAvatarURL(msg store.Message) string {
+	if msg.AvatarURL != "" {
+		return msg.AvatarURL
+	}
+	if msg.UserID != "" {
+		if u, ok := m.userByID[msg.UserID]; ok && u.AvatarURL != "" {
+			return u.AvatarURL
+		}
+	}
+	return ""
+}
+
+func (m *Model) queueAvatarsCmd(teamID string, msgs []store.Message) tea.Cmd {
+	if len(msgs) == 0 {
+		return nil
+	}
+	var cmds []tea.Cmd
+	seen := make(map[string]bool)
+	// Walk newest-first so visible senders load first.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		u := m.messageAvatarURL(msgs[i])
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		if existing, ok := m.avatars[u]; ok && (existing.loading || existing.img != nil || existing.err != nil) {
+			continue
+		}
+		m.avatars[u] = &avatarState{loading: true}
+		tID := teamID
+		avatarURL := u
+		fname := AvatarCacheFilename(avatarURL)
+		cmds = append(cmds, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+			defer cancel()
+			var res rpc.DownloadResult
+			if err := m.client.Call(ctx, "download", rpc.DownloadParams{
+				TeamID:   tID,
+				URL:      avatarURL,
+				Filename: fname,
+			}, &res); err != nil {
+				return avatarReadyMsg{url: avatarURL, err: err}
+			}
+			img, err := PrepareAvatarImage(res.Path)
+			if err != nil {
+				return avatarReadyMsg{url: avatarURL, err: err}
+			}
+			return avatarReadyMsg{url: avatarURL, img: img}
+		})
+		if len(cmds) >= 24 {
+			break
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
 func (m *Model) queueMessageCustomEmojisCmd(teamID string, msgs []store.Message) tea.Cmd {
 	if len(msgs) == 0 {
 		return nil
@@ -2630,12 +2734,14 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			msgIdx         int
 			dividers       []string
 			body           string
+			avatarURL      string
 			hasThreadReply bool
 			slots          map[string]imgSlot
 		}
 
 		entries := make([]renderedEntry, 0, len(msgs))
 		var prevAuthor string
+		var prevAvatar string
 		var prevTime time.Time
 		var prevDay string
 		unreadShown := false
@@ -2673,13 +2779,24 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 				author = "Slack"
 			}
 
-			grouped := author == prevAuthor && !t.IsZero() && !prevTime.IsZero() && t.Sub(prevTime) < 5*time.Minute
+			avURL := m.messageAvatarURL(msg)
+			grouped := author == prevAuthor && avURL == prevAvatar && !t.IsZero() && !prevTime.IsZero() && t.Sub(prevTime) < 5*time.Minute
 			prevAuthor = author
+			prevAvatar = avURL
 			prevTime = t
 
 			var msgBuf strings.Builder
+			entryAvatarURL := ""
 			if !grouped {
-				header := m.styles.authorStyle(author).Render(author) + "  " + m.styles.timestamp.Render(FormatSlackTS(msg.TS))
+				headerPrefix := ""
+				if avURL != "" {
+					if st := m.avatars[avURL]; st == nil || st.err == nil {
+						// Reserve 2 cells for the square Kitty avatar + 1 space gap so text never shifts on load.
+						headerPrefix = "   "
+						entryAvatarURL = avURL
+					}
+				}
+				header := headerPrefix + m.styles.authorStyle(author).Render(author) + "  " + m.styles.timestamp.Render(FormatSlackTS(msg.TS))
 				if msg.EditedTS != "" {
 					header += " " + m.styles.subtle.Render("(edited)")
 				}
@@ -2731,6 +2848,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 				msgIdx:         i,
 				dividers:       divs,
 				body:           m.styles.msgNormal.Render(msgBuf.String()),
+				avatarURL:      entryAvatarURL,
 				hasThreadReply: msg.ReplyCount > 0 && msg.ThreadTS == msg.TS,
 				slots:          slots,
 			})
@@ -2753,6 +2871,9 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 					line:         l,
 					msgIdx:       e.msgIdx,
 					isThreadHint: isHint,
+				}
+				if pi == 0 && e.avatarURL != "" {
+					fm.avatarURL = e.avatarURL
 				}
 				if len(e.slots) > 0 && strings.Contains(l, "\x00IMG:") {
 					for tok, sl := range e.slots {
@@ -2877,6 +2998,20 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			}
 		}
 		allLines = append(allLines, line)
+		if fm.avatarURL != "" {
+			if av := m.avatars[fm.avatarURL]; av != nil && av.img != nil {
+				clipCopy := clipRect
+				m.frameImages = append(m.frameImages, tea.Image{
+					Image:  av.img,
+					Key:    "avatar:" + fm.avatarURL,
+					X:      originX + 4,
+					Y:      baseY + row,
+					Width:  2,
+					Height: 1,
+					Clip:   &clipCopy,
+				})
+			}
+		}
 		if fm.imgKey != "" && !seenImg[fm.imgKey] {
 			seenImg[fm.imgKey] = true
 			if st := m.inlineImages[fm.imgKey]; st != nil && st.img != nil {

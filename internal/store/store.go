@@ -145,6 +145,7 @@ type Message struct {
 	CreatedAt   int64             `json:"created_at"`
 	// Enriched on read:
 	AuthorName string `json:"author_name,omitempty"`
+	AvatarURL  string `json:"avatar_url,omitempty"`
 }
 
 // Draft represents a staged (unsent) reply created by the user or an agent.
@@ -312,6 +313,7 @@ func (s *Store) migrate() error {
 	for _, alter := range []string{
 		`ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';`,
 		`ALTER TABLE messages ADD COLUMN blocks_json TEXT NOT NULL DEFAULT '[]';`,
+		`ALTER TABLE messages ADD COLUMN avatar_url TEXT NOT NULL DEFAULT '';`,
 	} {
 		_, _ = s.db.Exec(alter)
 	}
@@ -682,8 +684,8 @@ func (s *Store) UpsertMessage(m Message) error {
 	defer tx.Rollback()
 
 	_, err = tx.Exec(`
-		INSERT INTO messages(team_id, channel_id, ts, thread_ts, user_id, bot_id, username, text, subtype, edited_ts, reply_count, latest_reply, reactions_json, files_json, attachments_json, blocks_json, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages(team_id, channel_id, ts, thread_ts, user_id, bot_id, username, text, subtype, edited_ts, reply_count, latest_reply, reactions_json, files_json, attachments_json, blocks_json, avatar_url, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(team_id, channel_id, ts) DO UPDATE SET
 			thread_ts=CASE WHEN excluded.thread_ts != '' THEN excluded.thread_ts ELSE messages.thread_ts END,
 			user_id=CASE WHEN excluded.user_id != '' THEN excluded.user_id ELSE messages.user_id END,
@@ -696,8 +698,9 @@ func (s *Store) UpsertMessage(m Message) error {
 			reactions_json=CASE WHEN excluded.reactions_json != '[]' THEN excluded.reactions_json ELSE messages.reactions_json END,
 			files_json=CASE WHEN excluded.files_json != '[]' THEN excluded.files_json ELSE messages.files_json END,
 			attachments_json=CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE messages.attachments_json END,
-			blocks_json=CASE WHEN excluded.blocks_json != '[]' THEN excluded.blocks_json ELSE messages.blocks_json END
-	`, m.TeamID, m.ChannelID, m.TS, m.ThreadTS, m.UserID, m.BotID, m.Username, m.Text, m.Subtype, m.EditedTS, m.ReplyCount, m.LatestReply, string(reactJSON), string(filesJSON), string(attJSON), string(blocksJSON), m.CreatedAt)
+			blocks_json=CASE WHEN excluded.blocks_json != '[]' THEN excluded.blocks_json ELSE messages.blocks_json END,
+			avatar_url=CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE messages.avatar_url END
+	`, m.TeamID, m.ChannelID, m.TS, m.ThreadTS, m.UserID, m.BotID, m.Username, m.Text, m.Subtype, m.EditedTS, m.ReplyCount, m.LatestReply, string(reactJSON), string(filesJSON), string(attJSON), string(blocksJSON), m.AvatarURL, m.CreatedAt)
 	if err != nil {
 		return err
 	}
@@ -793,7 +796,8 @@ func (s *Store) ListMessages(teamID, channelID string, limit int) ([]Message, er
 	rows, err := s.db.Query(`
 		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
 		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
-		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
+		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
 		FROM messages m
 		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
 		WHERE m.team_id = ? AND m.channel_id = ?
@@ -824,7 +828,8 @@ func (s *Store) ListThreadReplies(teamID, channelID, threadTS string, limit int)
 	rows, err := s.db.Query(`
 		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
 		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
-		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
+		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
 		FROM messages m
 		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
 		WHERE m.team_id = ? AND m.channel_id = ? AND (m.ts = ? OR m.thread_ts = ?)
@@ -853,7 +858,8 @@ func (s *Store) SearchLocal(teamID, query string, limit int) ([]Message, error) 
 	sqlStr := `
 		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
 		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
-		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
+		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
 		FROM messages_fts f
 		JOIN messages m ON m.team_id = f.team_id AND m.channel_id = f.channel_id AND m.ts = f.ts
 		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
@@ -884,7 +890,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 		if err := rows.Scan(
 			&m.TeamID, &m.ChannelID, &m.TS, &m.ThreadTS, &m.UserID, &m.BotID, &m.Username, &m.Text, &m.Subtype,
 			&m.EditedTS, &m.ReplyCount, &m.LatestReply, &reactRaw, &filesRaw, &attRaw, &blocksRaw, &m.CreatedAt,
-			&uDisp, &uReal, &uName,
+			&uDisp, &uReal, &uName, &m.AvatarURL,
 		); err != nil {
 			return nil, err
 		}
