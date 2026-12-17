@@ -18,6 +18,8 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/slack"
 	"github.com/kvkenyon/slack-rex/internal/store"
+	"github.com/kvkenyon/slack-rex/internal/updater"
+	"github.com/kvkenyon/slack-rex/internal/version"
 )
 
 type workspaceRuntime struct {
@@ -43,9 +45,12 @@ type Daemon struct {
 	store     *store.Store
 	rpcServer *rpc.Server
 
-	mu         sync.RWMutex
-	workspaces map[string]*workspaceRuntime
-	markQueue  map[string]*pendingMark
+	mu            sync.RWMutex
+	workspaces    map[string]*workspaceRuntime
+	markQueue     map[string]*pendingMark
+	latestVersion string
+	updateURL     string
+	stopFn        context.CancelFunc
 }
 
 // New constructs a Daemon ready to Run.
@@ -64,6 +69,12 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 
 // Run starts all configured Slack workspace streams and serves the Unix socket RPC until ctx cancels.
 func (d *Daemon) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d.mu.Lock()
+	d.stopFn = cancel
+	d.mu.Unlock()
+
 	if err := d.paths.EnsureDirs(); err != nil {
 		return err
 	}
@@ -75,7 +86,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		log.Printf("daemon: warning reading credentials: %v", err)
 	}
 	for _, creds := range credsList {
-		d.startWorkspace(ctx, creds)
+		d.startWorkspace(runCtx, creds)
 	}
 
 	// Periodic lightweight count reconciliation every 3 minutes in case a WS frame was missed.
@@ -84,16 +95,80 @@ func (d *Daemon) Run(ctx context.Context) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				d.syncAllCounts(ctx)
+				d.syncAllCounts(runCtx)
 			}
 		}
 	}()
 
-	log.Printf("slack-rex daemon listening on %s (%d workspace(s))", d.paths.SocketPath, len(credsList))
-	return d.rpcServer.Serve(ctx)
+	// Periodic GitHub release check (for live update notifications & optional auto-update).
+	if os.Getenv("SLACK_REX_NO_UPDATE_CHECK") == "" && !version.IsDev() {
+		go d.runUpdateChecker(runCtx)
+	}
+
+	log.Printf("slack-rex daemon %s listening on %s (%d workspace(s))", version.Version, d.paths.SocketPath, len(credsList))
+	return d.rpcServer.Serve(runCtx)
+}
+
+func (d *Daemon) runUpdateChecker(ctx context.Context) {
+	checkOnce := func() {
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		rel, err := updater.CheckLatest(cctx, updater.Options{})
+		if err != nil {
+			return
+		}
+		if !version.IsNewer(rel.TagName, version.Version) {
+			return
+		}
+		d.mu.Lock()
+		changed := d.latestVersion != rel.TagName
+		d.latestVersion = rel.TagName
+		d.updateURL = rel.HTMLURL
+		autoUpdate := d.cfg.AutoUpdate
+		stopFn := d.stopFn
+		d.mu.Unlock()
+
+		if changed {
+			log.Printf("daemon: new release %s available (%s)", rel.TagName, rel.HTMLURL)
+			d.rpcServer.Broadcast(rpc.Event{Type: "update_available"})
+		}
+		if autoUpdate {
+			uctx, ucancel := context.WithTimeout(ctx, 60*time.Second)
+			defer ucancel()
+			res, err := updater.Apply(uctx, updater.Options{})
+			if err != nil {
+				log.Printf("daemon: auto-update to %s failed: %v", rel.TagName, err)
+				return
+			}
+			if res.Updated {
+				log.Printf("daemon: auto-updated binary to %s (%s); exiting so supervisor restarts daemon", res.LatestVersion, res.BinaryPath)
+				if stopFn != nil {
+					stopFn()
+				}
+			}
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(20 * time.Second):
+		checkOnce()
+	}
+
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			checkOnce()
+		}
+	}
 }
 
 func (d *Daemon) startWorkspace(ctx context.Context, creds auth.WorkspaceCredentials) {
@@ -353,6 +428,8 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 				AuthError: rt.authErr,
 			})
 		}
+		latestVer := d.latestVersion
+		updateURL := d.updateURL
 		d.mu.RUnlock()
 		inbox, _ := d.store.Inbox("", false)
 		unread, mentions := 0, 0
@@ -361,11 +438,26 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			mentions += it.MentionCount
 		}
 		return rpc.StatusResult{
-			PID:        os.Getpid(),
-			Workspaces: ws,
-			Unread:     unread,
-			Mentions:   mentions,
+			PID:           os.Getpid(),
+			Version:       version.Version,
+			LatestVersion: latestVer,
+			UpdateURL:     updateURL,
+			Workspaces:    ws,
+			Unread:        unread,
+			Mentions:      mentions,
 		}, nil
+
+	case "shutdown":
+		d.mu.RLock()
+		stopFn := d.stopFn
+		d.mu.RUnlock()
+		if stopFn != nil {
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				stopFn()
+			}()
+		}
+		return map[string]bool{"ok": true}, nil
 
 	case "workspaces":
 		return d.store.ListWorkspaces()

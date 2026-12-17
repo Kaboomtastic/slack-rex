@@ -20,9 +20,12 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/daemon"
 	"github.com/kvkenyon/slack-rex/internal/rex"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
+	"github.com/kvkenyon/slack-rex/internal/service"
 	"github.com/kvkenyon/slack-rex/internal/slack"
 	"github.com/kvkenyon/slack-rex/internal/store"
 	"github.com/kvkenyon/slack-rex/internal/tui"
+	"github.com/kvkenyon/slack-rex/internal/updater"
+	"github.com/kvkenyon/slack-rex/internal/version"
 	rexembed "github.com/kvkenyon/slack-rex/lua"
 )
 
@@ -81,6 +84,12 @@ func main() {
 		runWatch(paths, args)
 	case "rex-install":
 		runRexInstall(args)
+	case "service":
+		runService(paths, args)
+	case "update":
+		runUpdate(paths, args)
+	case "version", "-v", "--version":
+		fmt.Println(version.Summary())
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -99,6 +108,9 @@ Usage:
 Core:
   auth          Add or refresh a Slack workspace (xoxc token + xoxd cookie)
   daemon        Run the persistent multi-workspace Slack sync daemon
+  service       Manage OS background daemon (launchd on macOS / systemd --user on Linux)
+  update        Check for and install the latest GitHub Release (with live daemon restart)
+  version       Print build version and commit
   tui           Launch the Bubble Tea Slack TUI (supports --channel / --thread pop-out mode)
   status        Show daemon health and connected workspaces
   sync          Trigger a workspace count/unread refresh
@@ -423,7 +435,14 @@ func runStatus(paths config.Paths, args []string) {
 		printJSON(status)
 		return
 	}
-	fmt.Printf("slack-rex daemon (pid %d) — %d unread, %d mentions\n", status.PID, status.Unread, status.Mentions)
+	ver := status.Version
+	if ver == "" {
+		ver = "dev"
+	}
+	fmt.Printf("slack-rex daemon %s (pid %d) — %d unread, %d mentions\n", ver, status.PID, status.Unread, status.Mentions)
+	if status.LatestVersion != "" {
+		fmt.Printf("  ⬆ update available: %s (run `slack-rex update`)\n", status.LatestVersion)
+	}
 	for _, w := range status.Workspaces {
 		state := "connected"
 		if w.AuthError != "" {
@@ -879,4 +898,203 @@ func runRexInstall(args []string) {
 	fmt.Println("  Alt+Cmd+M  Send to any channel/DM")
 	fmt.Println("  Alt+Cmd+K  Open floating Slack TUI overlay")
 	fmt.Println("  Alt+Cmd+O  Pop out a channel/DM into its own Rex tab")
+}
+
+func stopUnmanagedDaemon(paths config.Paths) {
+	cl := rpc.NewClient(paths.SocketPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = cl.Call(ctx, "shutdown", nil, nil)
+	cancel()
+
+	// Wait briefly for the old process to release the socket; fallback to SIGTERM via PID file if older binary lacked `shutdown` RPC.
+	for i := 0; i < 15; i++ {
+		c, ccancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		alive := cl.Ping(c)
+		ccancel()
+		if !alive {
+			return
+		}
+		if i == 5 {
+			if raw, err := os.ReadFile(paths.PIDPath); err == nil {
+				var pid int
+				if _, perr := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); perr == nil && pid > 1 {
+					if proc, ferr := os.FindProcess(pid); ferr == nil {
+						_ = proc.Signal(syscall.SIGTERM)
+					}
+				}
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func runService(paths config.Paths, args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: slack-rex service <install|uninstall|restart|status> [flags]")
+		os.Exit(2)
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "install":
+		fs := flag.NewFlagSet("service install", flag.ExitOnError)
+		binPath := fs.String("bin", "", "Path to slack-rex binary (default: current executable)")
+		autoUpdate := fs.Bool("auto-update", false, "Enable automatic background release updates in config.json")
+		_ = fs.Parse(subArgs)
+
+		if err := paths.EnsureDirs(); err != nil {
+			fatal(err)
+		}
+		if *autoUpdate {
+			cfg, err := config.Load(paths.ConfigPath)
+			if err != nil {
+				fatal(err)
+			}
+			cfg.AutoUpdate = true
+			if err := config.Save(paths.ConfigPath, cfg); err != nil {
+				fatal(err)
+			}
+		}
+
+		// Stop any unmanaged foreground/detached daemon before handing ownership to launchd/systemd.
+		stopUnmanagedDaemon(paths)
+
+		info, err := service.Install(*binPath, paths.LogPath)
+		if err != nil {
+			fatal(err)
+		}
+		// Wait briefly for socket readiness so immediate `slack-rex status` works.
+		cl := rpc.NewClient(paths.SocketPath)
+		for i := 0; i < 20; i++ {
+			c, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			ready := cl.Ping(c)
+			cancel()
+			if ready {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		fmt.Printf("Installed %s service (%s)\n", info.Manager, info.Label)
+		fmt.Printf("  Unit:   %s\n", info.UnitPath)
+		if info.BinPath != "" {
+			fmt.Printf("  Binary: %s\n", info.BinPath)
+		}
+		if paths.LogPath != "" {
+			fmt.Printf("  Logs:   %s\n", paths.LogPath)
+		}
+		if *autoUpdate {
+			fmt.Println("  Auto-update: enabled (checks GitHub Releases every 6h and restarts automatically)")
+		}
+		if info.PID > 0 {
+			fmt.Printf("  Status: running (pid %d)\n", info.PID)
+		}
+
+	case "uninstall":
+		if err := service.Uninstall(); err != nil {
+			fatal(err)
+		}
+		fmt.Println("Uninstalled slack-rex OS service.")
+
+	case "restart":
+		if err := service.Restart(); err != nil {
+			fatal(err)
+		}
+		fmt.Println("Restarted slack-rex service.")
+
+	case "status":
+		fs := flag.NewFlagSet("service status", flag.ExitOnError)
+		asJSON := fs.Bool("json", false, "Output JSON")
+		_ = fs.Parse(subArgs)
+
+		info, err := service.Status()
+		if err != nil && !info.Installed {
+			fatal(err)
+		}
+		if *asJSON {
+			printJSON(info)
+			return
+		}
+		state := "not installed"
+		if info.Installed && info.Running {
+			state = fmt.Sprintf("running (pid %d)", info.PID)
+		} else if info.Installed {
+			state = "installed (stopped)"
+		}
+		fmt.Printf("slack-rex service [%s]: %s\n", info.Manager, state)
+		fmt.Printf("  Unit:   %s\n", info.UnitPath)
+		if info.BinPath != "" {
+			fmt.Printf("  Binary: %s\n", info.BinPath)
+		}
+		if info.LogPath != "" {
+			fmt.Printf("  Logs:   %s\n", info.LogPath)
+		}
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown service command %q (expected install, uninstall, restart, status)\n", sub)
+		os.Exit(2)
+	}
+}
+
+func runUpdate(paths config.Paths, args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	checkOnly := fs.Bool("check", false, "Only check whether a newer release is available")
+	force := fs.Bool("force", false, "Reinstall latest release even if already on the same version")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	noRestart := fs.Bool("no-restart", false, "Do not restart the daemon after updating")
+	_ = fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	res, err := updater.Apply(ctx, updater.Options{
+		CheckOnly: *checkOnly,
+		Force:     *force,
+	})
+	if err != nil {
+		fatal(err)
+	}
+
+	restarted := ""
+	if res.Updated && !*noRestart {
+		if info, serr := service.Status(); serr == nil && info.Installed {
+			if rerr := service.Restart(); rerr != nil {
+				fmt.Fprintf(os.Stderr, "warning: updated binary but failed to restart %s service: %v\n", info.Manager, rerr)
+			} else {
+				restarted = info.Manager
+			}
+		} else {
+			// Restart standalone detached daemon if one was running.
+			cl := rpc.NewClient(paths.SocketPath)
+			pctx, pcancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			wasRunning := cl.Ping(pctx)
+			pcancel()
+			if wasRunning {
+				stopUnmanagedDaemon(paths)
+				ensureDaemonRunning(paths)
+				restarted = "daemon"
+			}
+		}
+	}
+
+	if *asJSON {
+		printJSON(res)
+		return
+	}
+	if *checkOnly {
+		if res.Available {
+			fmt.Printf("Update available: %s -> %s (%s)\nRun `slack-rex update` to install.\n", res.CurrentVersion, res.LatestVersion, res.ReleaseURL)
+		} else {
+			fmt.Printf("Up to date (%s; latest release is %s)\n", res.CurrentVersion, res.LatestVersion)
+		}
+		return
+	}
+	if !res.Updated {
+		fmt.Printf("Already up to date (%s).\n", res.CurrentVersion)
+		return
+	}
+	fmt.Printf("Updated slack-rex %s -> %s (%s)\n", res.CurrentVersion, res.LatestVersion, res.BinaryPath)
+	if restarted != "" {
+		fmt.Printf("Restarted %s service — open Rex TUI sessions will reconnect automatically.\n", restarted)
+	}
 }

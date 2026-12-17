@@ -15,6 +15,7 @@ type Config struct {
 	NotifyThreads     bool     `json:"notify_threads"`
 	MutedChannels     []string `json:"muted_channels,omitempty"`
 	MarkReadDebounceS int      `json:"mark_read_debounce_s"`
+	AutoUpdate        bool     `json:"auto_update,omitempty"`
 }
 
 // DefaultConfig returns sensible defaults tuned for low-noise Rex notifications.
@@ -34,6 +35,7 @@ type Paths struct {
 	SocketPath  string
 	PIDPath     string
 	ConfigPath  string
+	LogPath     string
 	FilesDir    string
 	FallbackKey string
 }
@@ -58,6 +60,7 @@ func ResolvePaths() (Paths, error) {
 		SocketPath:  filepath.Join(base, "daemon.sock"),
 		PIDPath:     filepath.Join(base, "daemon.pid"),
 		ConfigPath:  filepath.Join(base, "config.json"),
+		LogPath:     filepath.Join(base, "daemon.log"),
 		FilesDir:    filepath.Join(base, "files"),
 		FallbackKey: filepath.Join(base, "credentials.json"),
 	}, nil

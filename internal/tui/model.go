@@ -18,7 +18,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/kvkenyon/slack-rex/internal/rex"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
+	"github.com/kvkenyon/slack-rex/internal/service"
 	"github.com/kvkenyon/slack-rex/internal/store"
+	"github.com/kvkenyon/slack-rex/internal/updater"
 )
 
 // Options configures how the TUI starts (full workspace vs. focused pop-out tab/float).
@@ -94,6 +96,12 @@ type (
 	}
 	daemonEventMsg struct {
 		ev rpc.Event
+	}
+	daemonDisconnectedMsg  struct{}
+	daemonReconnectTickMsg struct{}
+	selfUpdateResultMsg    struct {
+		res updater.Result
+		err error
 	}
 	editorFinishedMsg struct {
 		text string
@@ -246,15 +254,17 @@ type Model struct {
 	emojiIdx       int
 	emojiForInsert bool // true: insert into composer; false: react to selected message
 
-	statusLine   string
-	errLine      string
-	typingNotice string
-	previewName  string
-	previewPath  string
-	previewImg   image.Image
-	previewCols  int
-	previewRows  int
-	frameImages  []tea.Image
+	statusLine    string
+	errLine       string
+	typingNotice  string
+	latestVersion string
+	updateURL     string
+	previewName   string
+	previewPath   string
+	previewImg    image.Image
+	previewCols   int
+	previewRows   int
+	frameImages   []tea.Image
 
 	// Exact screen hit-boxes recorded during View() for click accuracy.
 	sidebarTabUnreads clickRect
@@ -449,12 +459,18 @@ func (m *Model) subscribeDaemonCmd() tea.Cmd {
 	return func() tea.Msg {
 		ch, err := m.client.Subscribe(m.ctx)
 		if err != nil {
-			return nil
+			if m.ctx.Err() != nil {
+				return nil
+			}
+			return daemonDisconnectedMsg{}
 		}
 		m.events = ch
 		ev, ok := <-ch
 		if !ok {
-			return nil
+			if m.ctx.Err() != nil {
+				return nil
+			}
+			return daemonDisconnectedMsg{}
 		}
 		return daemonEventMsg{ev: ev}
 	}
@@ -467,9 +483,30 @@ func (m *Model) waitNextEventCmd() tea.Cmd {
 	return func() tea.Msg {
 		ev, ok := <-m.events
 		if !ok {
-			return nil
+			if m.ctx.Err() != nil {
+				return nil
+			}
+			return daemonDisconnectedMsg{}
 		}
 		return daemonEventMsg{ev: ev}
+	}
+}
+
+func (m *Model) selfUpdateCmd() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 60*time.Second)
+		defer cancel()
+		res, err := updater.Apply(ctx, updater.Options{})
+		if err != nil {
+			return selfUpdateResultMsg{res: res, err: err}
+		}
+		if res.Updated {
+			// Restart OS service if installed; otherwise ask the running daemon to exit so it restarts cleanly.
+			if rerr := service.Restart(); rerr != nil {
+				_ = m.client.Call(ctx, "shutdown", nil, nil)
+			}
+		}
+		return selfUpdateResultMsg{res: res}
 	}
 }
 
@@ -689,6 +726,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.errLine = ""
 		m.workspaces = msg.status.Workspaces
+		m.latestVersion = msg.status.LatestVersion
+		m.updateURL = msg.status.UpdateURL
 		m.channels = msg.channels
 		m.channelByID = make(map[string]store.Channel, len(msg.channels))
 		for _, c := range msg.channels {
@@ -707,7 +746,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rebuildSidebarRows()
 		m.msgCacheRev++
 		m.syncOSCStatus()
-		if m.statusLine == "Connecting to slack-rex daemon…" {
+		if m.statusLine == "Connecting to slack-rex daemon…" || m.statusLine == "Reconnecting to slack-rex daemon…" {
 			m.statusLine = ""
 		}
 
@@ -929,12 +968,38 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		st.err = nil
 		return m, nil
 
+	case daemonDisconnectedMsg:
+		m.events = nil
+		if m.statusLine == "" {
+			m.statusLine = "Reconnecting to slack-rex daemon…"
+		}
+		return m, tea.Tick(1500*time.Millisecond, func(time.Time) tea.Msg {
+			return daemonReconnectTickMsg{}
+		})
+
+	case daemonReconnectTickMsg:
+		return m, tea.Batch(m.subscribeDaemonCmd(), m.loadBootstrapCmd())
+
+	case selfUpdateResultMsg:
+		if msg.err != nil {
+			m.errLine = "Update failed: " + msg.err.Error()
+			return m, nil
+		}
+		m.errLine = ""
+		if !msg.res.Updated {
+			m.statusLine = fmt.Sprintf("Already up to date (%s)", msg.res.CurrentVersion)
+			return m, nil
+		}
+		m.latestVersion = ""
+		m.statusLine = fmt.Sprintf("Updated to %s & restarted daemon — reopen TUI to load new UI", msg.res.LatestVersion)
+		return m, nil
+
 	case daemonEventMsg:
 		var cmds []tea.Cmd
 		cmds = append(cmds, m.waitNextEventCmd())
 		ev := msg.ev
 		switch ev.Type {
-		case "inbox_changed", "auth_error", "connected", "draft_changed":
+		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available":
 			cmds = append(cmds, m.loadBootstrapCmd())
 		case "message", "message_changed", "message_deleted", "reaction":
 			if m.activeChan != nil && ev.ChannelID == m.activeChan.ID {
@@ -1402,6 +1467,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "i", "a":
 		m.setFocus(focusComposer)
 		return m, nil
+	case "U":
+		m.errLine = ""
+		m.statusLine = "Checking GitHub Releases for update…"
+		return m, m.selfUpdateCmd()
 	case "u":
 		if !m.popoutMode {
 			m.unreadsOnly = !m.unreadsOnly
@@ -1904,8 +1973,12 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case modalImagePreview:
 		if key == "o" && m.previewPath != "" {
-			_ = rex.Open(m.previewPath)
-			m.statusLine = "Opened " + m.previewName + " via rex open"
+			if err := rex.Open(m.previewPath); err != nil {
+				m.errLine = err.Error()
+			} else {
+				m.errLine = ""
+				m.statusLine = "Opened " + m.previewName + " (" + m.previewPath + ")"
+			}
 			m.modal = modalNone
 			return m, nil
 		}
@@ -2232,8 +2305,12 @@ func (m *Model) footerText() string {
 	if !m.unreadsOnly {
 		modeLabel = "unreads"
 	}
-	return fmt.Sprintf("%s %s · %s jump · %s reply · %s thread · %s read · %s mute · %s react · %s help",
-		k("u"), modeLabel, k("Ctrl+K"), k("i"), k("t"), k("m"), k("M"), k("+"), k("?"))
+	prefix := ""
+	if m.latestVersion != "" {
+		prefix = m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
+	}
+	return fmt.Sprintf("%s%s %s · %s jump · %s reply · %s thread · %s read · %s mute · %s react · %s help",
+		prefix, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("t"), k("m"), k("M"), k("+"), k("?"))
 }
 
 func (m *Model) renderSidebar(w, h int) string {
@@ -3235,7 +3312,8 @@ func (m *Model) renderModal() string {
 			"  M              Mute / unmute channel (syncs to Slack & hides from Unreads)",
 			"  p / f          Pop out to Rex Tab (`p`) or Floating Pane (`f`)",
 			"  [              Toggle sidebar    |   w   Cycle workspace",
-			"  r              Refresh history   |   q   Quit",
+			"  r              Refresh history   |   U   Update to latest release",
+			"  q              Quit",
 			"",
 			m.styles.subtle.Render("Press Esc or click to close"),
 		}, "\n")
