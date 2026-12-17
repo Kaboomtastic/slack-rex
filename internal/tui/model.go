@@ -730,7 +730,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errLine = ""
 		ch := msg.channel
 		sameChan := m.activeChan != nil && m.activeChan.ID == ch.ID
-		wasAtBottom := !sameChan || (!m.timelineManualScroll && (m.timelineScroll < 0 || m.msgIdx >= len(m.messages)-1))
+		wasAtBottom := !sameChan || m.timelineScroll < 0
 		m.activeChan = &ch
 		m.messages = msg.messages
 		m.msgCacheRev++
@@ -766,7 +766,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		sameThread := m.threadOpen && m.threadTS == msg.threadTS
-		wasAtBottom := !sameThread || (!m.threadManualScroll && (m.threadScroll < 0 || m.threadIdx >= len(m.threadMsgs)-1))
+		wasAtBottom := !sameThread || m.threadScroll < 0
 		m.threadOpen = true
 		m.threadTS = msg.threadTS
 		m.threadMsgs = msg.messages
@@ -971,37 +971,39 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 			m.sidebarIdx = next
 		}
 	case m.threadOpen && m.threadRect.contains(mouse.X, mouse.Y):
+		if m.threadMaxScroll <= 0 {
+			return m, nil
+		}
 		cur := m.threadScroll
 		if cur < 0 {
 			cur = m.threadMaxScroll
 		}
 		next := cur + delta*step
-		if next < 0 {
-			next = 0
-		}
-		if next >= m.threadMaxScroll {
+		if next <= 0 {
+			m.threadScroll = 0
+		} else if next >= m.threadMaxScroll {
 			m.threadScroll = -1
-			m.threadManualScroll = false
 		} else {
 			m.threadScroll = next
-			m.threadManualScroll = true
 		}
+		m.threadManualScroll = true
 	default:
+		if m.timelineMaxScroll <= 0 {
+			return m, nil
+		}
 		cur := m.timelineScroll
 		if cur < 0 {
 			cur = m.timelineMaxScroll
 		}
 		next := cur + delta*step
-		if next < 0 {
-			next = 0
-		}
-		if next >= m.timelineMaxScroll {
+		if next <= 0 {
+			m.timelineScroll = 0
+		} else if next >= m.timelineMaxScroll {
 			m.timelineScroll = -1
-			m.timelineManualScroll = false
 		} else {
 			m.timelineScroll = next
-			m.timelineManualScroll = true
 		}
+		m.timelineManualScroll = true
 	}
 	return m, nil
 }
@@ -2845,7 +2847,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 		}
 	}
 	if scrollTop != nil {
-		if top == maxTop && (!manualScroll && selEntryPos == len(spans)-1) {
+		if top == maxTop && (*scrollTop < 0 || (!manualScroll && selEntryPos == len(spans)-1)) {
 			*scrollTop = -1
 		} else {
 			*scrollTop = top

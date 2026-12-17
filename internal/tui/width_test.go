@@ -110,6 +110,28 @@ func TestScrollAndComposerIntegrity(t *testing.T) {
 		m.Update(tea.MouseWheelMsg{X: 100, Y: 30, Button: tea.MouseWheelDown})
 		verify("wheel-down")
 	}
+	// Regression: scrolling down past bottom while an older message is selected must NEVER bounce back up!
+	m.msgIdx = 2
+	m.timelineManualScroll = false
+	m.timelineScroll = 0
+	_ = m.View()
+	prevScroll := 0
+	for i := 0; i < 60; i++ {
+		m.Update(tea.MouseWheelMsg{X: 100, Y: 30, Button: tea.MouseWheelDown})
+		_ = m.View()
+		cur := m.timelineScroll
+		if cur < 0 {
+			cur = m.timelineMaxScroll
+		}
+		if cur < prevScroll {
+			t.Fatalf("scroll wheel bounced backwards at tick %d: cur=%d < prev=%d (max=%d)", i, cur, prevScroll, m.timelineMaxScroll)
+		}
+		prevScroll = cur
+	}
+	if m.timelineScroll != -1 {
+		t.Fatalf("expected scroll pinned at bottom (-1), got %d", m.timelineScroll)
+	}
+
 	for i := 0; i < len(msgs); i++ {
 		m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
 		verify("key-k")
