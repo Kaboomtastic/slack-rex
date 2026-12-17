@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 590" width="1120" height="590" role="img" aria-label="slack-rex terminal UI preview">
+  <defs>
+    <style>
+      .mono { font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 12.5px; }
+      .mono-sm { font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 11.5px; }
+      .mono-xs { font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 10.5px; }
+      .titlebar { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif; font-size: 12.5px; font-weight: 500; }
+      .bold { font-weight: 700; }
+      .italic { font-style: italic; }
+      .link { fill: #58a6ff; text-decoration: underline; }
+    </style>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d131f"/>
+      <stop offset="100%" stop-color="#080c14"/>
+    </linearGradient>
+    <linearGradient id="chartGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>
+    </linearGradient>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <!-- Outer Rex Window -->
+  <rect x="8" y="8" width="1104" height="574" rx="12" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="1.2" filter="url(#shadow)"/>
+
+  <!-- Window Titlebar -->
+  <path d="M 20 8 H 1100 Q 1112 8 1112 20 V 38 H 8 V 20 Q 8 8 20 8 Z" fill="#111827"/>
+  <line x1="8" y1="38" x2="1112" y2="38" stroke="#1e293b" stroke-width="1"/>
+  <circle cx="28" cy="23" r="5.5" fill="#ff5f56"/>
+  <circle cx="46" cy="23" r="5.5" fill="#ffbd2e"/>
+  <circle cx="64" cy="23" r="5.5" fill="#27c93f"/>
+  <text x="560" y="27" text-anchor="middle" class="titlebar" fill="#cbd5e1">Slack (4) · #engineering</text>
+
+  <!-- ==================== LEFT SIDEBAR ==================== -->
+  <rect x="18" y="48" width="212" height="504" rx="8" fill="#0b101b" stroke="#334155" stroke-width="1"/>
+
+  <!-- Filter Tabs -->
+  <rect x="30" y="59" width="84" height="22" rx="4" fill="#3b82f6"/>
+  <text x="72" y="74" text-anchor="middle" class="mono-sm bold" fill="#0b101b">Unreads 4</text>
+  <text x="132" y="74" class="mono-sm" fill="#64748b">All</text>
+  <line x1="30" y1="90" x2="218" y2="90" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Sidebar Sections -->
+  <text x="30" y="108" class="mono-xs bold" fill="#64748b">MENTIONS</text>
+  <text x="30" y="128" class="mono-sm bold" fill="#f87171">• @Alice</text>
+  <text x="214" y="128" text-anchor="end" class="mono-sm bold" fill="#f87171">@1</text>
+
+  <text x="30" y="156" class="mono-xs bold" fill="#64748b">UNREAD CHANNELS</text>
+  <rect x="26" y="164" width="196" height="22" rx="4" fill="#132238"/>
+  <text x="30" y="179" class="mono-sm bold" fill="#38bdf8">▸ #engineering</text>
+  <text x="214" y="179" text-anchor="end" class="mono-sm bold" fill="#fbbf24">2</text>
+
+  <text x="30" y="201" class="mono-sm bold" fill="#e2e8f0">• #deploys</text>
+  <text x="214" y="201" text-anchor="end" class="mono-sm bold" fill="#fbbf24">1</text>
+
+  <text x="30" y="223" class="mono-sm bold" fill="#e2e8f0">• #design</text>
+  <text x="214" y="223" text-anchor="end" class="mono-sm bold" fill="#fbbf24">1</text>
+
+  <text x="30" y="254" class="mono-xs bold" fill="#64748b">MUTED</text>
+  <text x="30" y="274" class="mono-sm" fill="#475569">  #noisy-alerts</text>
+
+  <!-- ==================== CENTER TIMELINE PANE ==================== -->
+  <rect x="238" y="48" width="538" height="504" rx="8" fill="#0b101b" stroke="#3b82f6" stroke-width="1.3"/>
+
+  <!-- Header -->
+  <text x="254" y="73" class="mono bold" fill="#f1f5f9">#engineering</text>
+  <text x="352" y="73" class="mono-sm bold" fill="#fbbf24">(2 unread)</text>
+  <text x="434" y="73" class="mono-sm" fill="#64748b">Ship fast, break nothing</text>
+  <line x1="252" y1="86" x2="762" y2="86" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Message 1: Alice -->
+  <text x="262" y="108" class="mono bold" fill="#60a5fa">Alice</text>
+  <text x="308" y="108" class="mono-sm" fill="#64748b">14:22</text>
+  <text x="262" y="128" class="mono link">[Linear] ENG-42: Switch TUI to Ultraviolet framebuffer</text>
+  <text x="262" y="147" class="mono" fill="#e2e8f0">Dropped p99 frame time from 48ms → &lt;1ms with DEC 2026</text>
+  <text x="262" y="167" class="mono-sm bold" fill="#4ade80">👍 4</text>
+  <text x="312" y="167" class="mono-sm bold" fill="#4ade80">🔥 2</text>
+  <text x="262" y="186" class="mono-sm italic" fill="#38bdf8">↳ 2 replies  (press t)</text>
+
+  <!-- New Messages Divider -->
+  <line x1="254" y1="208" x2="452" y2="208" stroke="#7f1d1d" stroke-width="1"/>
+  <text x="507" y="212" text-anchor="middle" class="mono-xs bold" fill="#f87171">New Messages</text>
+  <line x1="562" y1="208" x2="760" y2="208" stroke="#7f1d1d" stroke-width="1"/>
+
+  <!-- Message 2: GitHub (selected with blue left bar) -->
+  <rect x="252" y="224" width="3" height="252" rx="1.5" fill="#3b82f6"/>
+  <text x="264" y="238" class="mono bold" fill="#4ade80">GitHub</text>
+  <text x="320" y="238" class="mono-sm" fill="#64748b">14:27</text>
+  <text x="264" y="257" class="mono" fill="#cbd5e1">Pull request merged by alice</text>
+
+  <!-- Colored PR Attachment Card -->
+  <rect x="266" y="268" width="3.5" height="60" rx="1.5" fill="#2cbe4e"/>
+  <text x="278" y="282" class="mono bold link">#42 feat: Bubble Tea v2 + Kitty inline images</text>
+  <text x="278" y="302" class="mono-sm bold" fill="#e2e8f0">Repo</text>
+  <text x="438" y="302" class="mono-sm bold" fill="#e2e8f0">Status</text>
+  <text x="278" y="318" class="mono-sm" fill="#94a3b8">acme/slack-rex</text>
+  <text x="438" y="318" class="mono-sm" fill="#4ade80">Merged</text>
+
+  <!-- Inline Kitty Image Preview Card -->
+  <rect x="266" y="340" width="278" height="114" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="278" y="357" class="mono-xs bold" fill="#94a3b8">Frame Render Time (ms) — Kitty Inline</text>
+  <line x1="278" y1="436" x2="530" y2="436" stroke="#334155" stroke-width="1"/>
+  <line x1="278" y1="398" x2="530" y2="398" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
+  <path d="M 278 370 L 320 374 L 362 372 L 388 428 L 436 431 L 484 432 L 530 432 L 530 436 L 278 436 Z" fill="url(#chartGrad)"/>
+  <polyline points="278,370 320,374 362,372 388,428 436,431 484,432 530,432" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="388" cy="428" r="3.5" fill="#4ade80"/>
+  <text x="398" y="422" class="mono-xs bold" fill="#4ade80">0.6ms (v2)</text>
+  <text x="282" y="388" class="mono-xs" fill="#f87171">48ms (v1)</text>
+  <text x="266" y="472" class="mono-xs" fill="#64748b">perf-chart.png  (v zoom · o open)</text>
+
+  <!-- Timeline Slim Composer (background while thread open) -->
+  <rect x="252" y="502" width="510" height="36" rx="6" fill="#0f1624" stroke="#334155" stroke-width="1"/>
+  <text x="266" y="524" class="mono-sm" fill="#64748b">Message #engineering</text>
+  <text x="748" y="524" text-anchor="end" class="mono-xs" fill="#475569">Esc closes thread</text>
+
+  <!-- ==================== RIGHT THREAD DRAWER ==================== -->
+  <rect x="784" y="48" width="318" height="504" rx="8" fill="#0b101b" stroke="#334155" stroke-width="1"/>
+
+  <text x="800" y="73" class="mono bold" fill="#f1f5f9">Thread</text>
+  <text x="858" y="73" class="mono-sm" fill="#64748b">[Esc close]</text>
+  <line x1="798" y1="86" x2="1088" y2="86" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Today Divider -->
+  <line x1="800" y1="108" x2="914" y2="108" stroke="#1e293b" stroke-width="1"/>
+  <text x="943" y="112" text-anchor="middle" class="mono-xs bold" fill="#64748b">Today</text>
+  <line x1="972" y1="108" x2="1086" y2="108" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Thread Msg 1 -->
+  <text x="808" y="136" class="mono bold" fill="#60a5fa">Alice</text>
+  <text x="854" y="136" class="mono-sm" fill="#64748b">14:25</text>
+  <text x="808" y="156" class="mono" fill="#e2e8f0">Ready to merge?</text>
+
+  <!-- Thread Msg 2 -->
+  <text x="808" y="190" class="mono bold" fill="#c084fc">Bob</text>
+  <text x="840" y="190" class="mono-sm" fill="#64748b">14:26</text>
+  <text x="808" y="210" class="mono" fill="#e2e8f0">Ship it! Zero flicker on 120Hz</text>
+  <text x="808" y="228" class="mono" fill="#e2e8f0">trackpad scroll.</text>
+  <text x="808" y="248" class="mono-sm bold" fill="#4ade80">💯 2</text>
+
+  <!-- Active Thread Composer (Redesigned!) -->
+  <rect x="798" y="458" width="290" height="80" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="810" y="480" class="mono-sm" fill="#f1f5f9">Looks great, merging now!</text>
+  <rect x="986" y="468" width="7" height="14" rx="1" fill="#e2e8f0"/>
+  <text x="810" y="526" class="mono-xs" fill="#64748b">Alt+E emoji · Ctrl+V image</text>
+  <rect x="1024" y="512" width="54" height="20" rx="4" fill="#22c55e"/>
+  <text x="1051" y="526" text-anchor="middle" class="mono-xs bold" fill="#052e16">Send ↵</text>
+
+  <!-- ==================== BOTTOM STATUS BAR ==================== -->
+  <text x="24" y="571" class="mono-xs" fill="#64748b">
+    <tspan class="bold" fill="#cbd5e1">u</tspan> all ·
+    <tspan class="bold" fill="#cbd5e1">Ctrl+K</tspan> jump ·
+    <tspan class="bold" fill="#cbd5e1">i</tspan> reply ·
+    <tspan class="bold" fill="#cbd5e1">t</tspan> thread ·
+    <tspan class="bold" fill="#cbd5e1">m</tspan> read ·
+    <tspan class="bold" fill="#cbd5e1">M</tspan> mute ·
+    <tspan class="bold" fill="#cbd5e1">+</tspan> react ·
+    <tspan class="bold" fill="#cbd5e1">v</tspan> zoom ·
+    <tspan class="bold" fill="#cbd5e1">p/f</tspan> pop-out ·
+    <tspan class="bold" fill="#cbd5e1">?</tspan> help
+  </text>
+</svg>

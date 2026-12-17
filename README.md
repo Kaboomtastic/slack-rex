@@ -8,32 +8,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Admin Approval](https://img.shields.io/badge/Slack%20Admin%20Approval-Not%20Required-2cbe4e)](#2-authenticate-zero-admin-approval)
 
----
-
-```text
-╭──────────────────────╮╭──────────────────────────────────────────────────────────────╮╭───────────────────────────────╮
-│  Unreads 4   All     ││ #engineering (2 unread)  Ship fast, break nothing            ││ 🧵 Thread  [Esc close]        │
-│ ──────────────────── ││ ──────────────────────────────────────────────────────────── ││ ───────────────────────────── │
-│ MENTIONS             ││   Alice  14:22                                               ││ ─────────── Today ─────────── │
-│ • @Alice          @1 ││   [Linear] ENG-42: Switch TUI to Ultraviolet framebuffer     ││ ┃ Alice  14:25                │
-│ UNREAD CHANNELS      ││   Dropped p99 frame time from 48ms → <1ms with DEC 2026 🚀   ││ ┃ Ready to merge?             │
-│ ▸ #engineering     2 ││   👍 4   🔥 2                                                ││                               │
-│ • #deploys         1 ││   ↳ 🧵 2 replies  (press t)                                  ││   Bob  14:26                  │
-│ • #design          1 ││                                                              ││   Ship it! Zero flicker on    │
-│                      ││ ─────────────────────── New Messages ─────────────────────── ││   120Hz trackpad scroll 💯    │
-│                      ││   GitHub  14:27                                              ││                               │
-│                      ││   Pull request merged by alice                               ││                               │
-│                      ││   ┃ #42 feat: Bubble Tea v2 + Kitty inline images            ││                               │
-│                      ││   ┃ Repo: acme/slack-rex   Status: Merged                    ││                               │
-│                      ││   🖼️ demo.png (renders inline via Kitty Graphics · v zoom)   ││                               │
-│                      ││                                                              ││                               │
-│                      ││ ╭──────────────────────────────────────────────────────────╮ ││ ╭───────────────────────────╮ │
-│                      ││ │ Message #engineering                   Esc closes thread │ ││ │ Reply in thread…          │ │
-│                      ││ ╰──────────────────────────────────────────────────────────╯ ││ │ Alt+E emoji      Send ↵   │ │
-│                      ││                                                              ││ ╰───────────────────────────╯ │
-╰──────────────────────╯╰──────────────────────────────────────────────────────────────╯╰───────────────────────────────╯
- u all · Ctrl+K jump · i reply · t thread · m read · M mute · + react · ? help
-```
+<p align="center">
+  <img src="docs/preview.svg" alt="slack-rex 3-pane terminal UI with inline Kitty image, GitHub PR card, Linear links, and thread drawer" width="100%" />
+</p>
 
 ## Why `slack-rex`?
 
