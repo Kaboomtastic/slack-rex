@@ -1,0 +1,905 @@
+package slack
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kvkenyon/slack-rex/internal/store"
+)
+
+// ErrAuthExpired indicates the xoxc/xoxd session is no longer valid.
+var ErrAuthExpired = errors.New("slack session expired; run `slack-rex auth` to refresh")
+
+const defaultBaseURL = "https://slack.com/api/"
+
+// Client talks to Slack's Web API and web-client internal endpoints using xoxc + xoxd.
+type Client struct {
+	teamID     string
+	token      string
+	cookie     string
+	baseURL    string
+	httpClient *http.Client
+
+	mu       sync.Mutex
+	lastCall time.Time
+	minGap   time.Duration
+}
+
+// NewClient creates a Slack API client for a workspace session.
+func NewClient(teamID, token, cookie string) *Client {
+	return &Client{
+		teamID:     teamID,
+		token:      token,
+		cookie:     cookie,
+		baseURL:    defaultBaseURL,
+		httpClient: &http.Client{Timeout: 25 * time.Second},
+		minGap:     120 * time.Millisecond, // gentle client-side pacing
+	}
+}
+
+// SetBaseURL overrides the Slack API base URL (used in tests or workspace-specific hosts).
+func (c *Client) SetBaseURL(u string) {
+	if !strings.HasSuffix(u, "/") {
+		u += "/"
+	}
+	c.baseURL = u
+}
+
+// SetHTTPClient overrides the underlying HTTP client (useful for tests/custom transports).
+func (c *Client) SetHTTPClient(hc *http.Client) {
+	c.httpClient = hc
+}
+
+// Token returns the xoxc token.
+func (c *Client) Token() string { return c.token }
+
+// Cookie returns the raw xoxd cookie value.
+func (c *Client) Cookie() string { return c.cookie }
+
+// TeamID returns the workspace team ID.
+func (c *Client) TeamID() string { return c.teamID }
+
+func (c *Client) pace(ctx context.Context) error {
+	c.mu.Lock()
+	wait := c.minGap - time.Since(c.lastCall)
+	if wait <= 0 {
+		c.lastCall = time.Now()
+		c.mu.Unlock()
+		return nil
+	}
+	c.lastCall = time.Now().Add(wait)
+	c.mu.Unlock()
+
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+type apiBaseResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+}
+
+func isAuthError(code string) bool {
+	switch code {
+	case "invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive", "ekm_access_denied":
+		return true
+	}
+	return false
+}
+
+// postForm calls a Slack API method with form-encoded parameters and decodes the JSON response.
+func (c *Client) postForm(ctx context.Context, method string, params url.Values, dst any) error {
+	if params == nil {
+		params = url.Values{}
+	}
+	endpoint := c.baseURL + method
+
+	for attempt := 0; attempt < 4; attempt++ {
+		if err := c.pace(ctx); err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(params.Encode()))
+		if err != nil {
+			return err
+		}
+		c.applyHeaders(req)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("slack %s: %w", method, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("slack %s read: %w", method, readErr)
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter := 2
+			if hdr := resp.Header.Get("Retry-After"); hdr != "" {
+				if n, err := strconv.Atoi(hdr); err == nil && n > 0 {
+					retryAfter = n
+				}
+			}
+			t := time.NewTimer(time.Duration(retryAfter) * time.Second)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+				continue
+			}
+		}
+
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("slack %s: HTTP %d: %s", method, resp.StatusCode, truncate(string(body), 200))
+		}
+
+		var base apiBaseResponse
+		if err := json.Unmarshal(body, &base); err != nil {
+			return fmt.Errorf("slack %s decode: %w", method, err)
+		}
+		if !base.OK {
+			if isAuthError(base.Error) {
+				return fmt.Errorf("%w (%s)", ErrAuthExpired, base.Error)
+			}
+			return fmt.Errorf("slack %s: %s", method, base.Error)
+		}
+		if dst != nil {
+			if err := json.Unmarshal(body, dst); err != nil {
+				return fmt.Errorf("slack %s unmarshal: %w", method, err)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("slack %s: exceeded retry budget (rate limited)", method)
+}
+
+func (c *Client) applyHeaders(req *http.Request) {
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Cookie", "d="+url.QueryEscape(c.cookie))
+	req.Header.Set("Origin", "https://app.slack.com")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Slack/4.41.0 Chrome/130.0.0.0 Safari/537.36")
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+// AuthTestResponse holds the result of auth.test.
+type AuthTestResponse struct {
+	URL    string `json:"url"`
+	Team   string `json:"team"`
+	User   string `json:"user"`
+	TeamID string `json:"team_id"`
+	UserID string `json:"user_id"`
+}
+
+// AuthTest verifies credentials and returns workspace/user identity.
+func (c *Client) AuthTest(ctx context.Context) (AuthTestResponse, error) {
+	var resp AuthTestResponse
+	if err := c.postForm(ctx, "auth.test", nil, &resp); err != nil {
+		return AuthTestResponse{}, err
+	}
+	if c.teamID == "" {
+		c.teamID = resp.TeamID
+	}
+	return resp, nil
+}
+
+// BootData holds workspace topology returned by client.userBoot or fallback conversations.
+type BootData struct {
+	Workspace store.Workspace
+	Channels  []store.Channel
+}
+
+type userBootRaw struct {
+	Self struct {
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		Prefs struct {
+			MutedChannels string `json:"muted_channels"`
+		} `json:"prefs"`
+	} `json:"self"`
+	Team struct {
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Domain string `json:"domain"`
+	} `json:"team"`
+	Channels []rawChannel `json:"channels"`
+	IMs      []rawChannel `json:"ims"`
+	Starred  []string     `json:"starred"`
+}
+
+type rawChannel struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	IsChannel  bool   `json:"is_channel"`
+	IsGroup    bool   `json:"is_group"`
+	IsIM       bool   `json:"is_im"`
+	IsMPIM     bool   `json:"is_mpim"`
+	IsPrivate  bool   `json:"is_private"`
+	IsMember   bool   `json:"is_member"`
+	IsArchived bool   `json:"is_archived"`
+	User       string `json:"user"`
+	LastRead   string `json:"last_read"`
+	Latest     any    `json:"latest"`
+	Topic      struct {
+		Value string `json:"value"`
+	} `json:"topic"`
+	Purpose struct {
+		Value string `json:"value"`
+	} `json:"purpose"`
+}
+
+func extractLatestTS(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case map[string]any:
+		if ts, ok := x["ts"].(string); ok {
+			return ts
+		}
+	}
+	return ""
+}
+
+// Boot loads the initial workspace metadata and channel/DM list via client.userBoot,
+// falling back to users.conversations if needed.
+func (c *Client) Boot(ctx context.Context) (BootData, error) {
+	var raw userBootRaw
+	err := c.postForm(ctx, "client.userBoot", url.Values{"include_min_version_bump_check": {"1"}}, &raw)
+	if err == nil && (len(raw.Channels) > 0 || len(raw.IMs) > 0) {
+		teamID := raw.Team.ID
+		if teamID == "" {
+			teamID = c.teamID
+		}
+		muted := make(map[string]bool)
+		for _, id := range strings.Split(raw.Self.Prefs.MutedChannels, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				muted[id] = true
+			}
+		}
+		starred := make(map[string]bool)
+		for _, id := range raw.Starred {
+			starred[id] = true
+		}
+
+		chans := make([]store.Channel, 0, len(raw.Channels)+len(raw.IMs))
+		for _, rc := range raw.Channels {
+			if rc.IsArchived {
+				continue
+			}
+			chans = append(chans, convertRawChannel(teamID, rc, muted[rc.ID], starred[rc.ID]))
+		}
+		for _, rc := range raw.IMs {
+			rc.IsIM = true
+			chans = append(chans, convertRawChannel(teamID, rc, muted[rc.ID], starred[rc.ID]))
+		}
+		return BootData{
+			Workspace: store.Workspace{
+				TeamID:   teamID,
+				Name:     raw.Team.Name,
+				Domain:   raw.Team.Domain,
+				UserID:   raw.Self.ID,
+				UserName: raw.Self.Name,
+			},
+			Channels: chans,
+		}, nil
+	}
+
+	// Fallback to official users.conversations
+	authInfo, aerr := c.AuthTest(ctx)
+	if aerr != nil {
+		return BootData{}, aerr
+	}
+	chans, cerr := c.ListConversations(ctx)
+	if cerr != nil {
+		return BootData{}, cerr
+	}
+	return BootData{
+		Workspace: store.Workspace{
+			TeamID:   authInfo.TeamID,
+			Name:     authInfo.Team,
+			UserID:   authInfo.UserID,
+			UserName: authInfo.User,
+		},
+		Channels: chans,
+	}, nil
+}
+
+func convertRawChannel(teamID string, rc rawChannel, isMuted, isStarred bool) store.Channel {
+	kind := "channel"
+	switch {
+	case rc.IsIM || strings.HasPrefix(rc.ID, "D"):
+		kind = "dm"
+	case rc.IsMPIM:
+		kind = "mpim"
+	case rc.IsPrivate || rc.IsGroup || strings.HasPrefix(rc.ID, "G"):
+		kind = "private"
+	}
+	return store.Channel{
+		TeamID:    teamID,
+		ID:        rc.ID,
+		Name:      rc.Name,
+		Kind:      kind,
+		IsPrivate: rc.IsPrivate || rc.IsGroup,
+		IsMember:  rc.IsMember || kind == "dm" || kind == "mpim",
+		IsMuted:   isMuted,
+		IsStarred: isStarred,
+		DMUserID:  rc.User,
+		Topic:     rc.Topic.Value,
+		Purpose:   rc.Purpose.Value,
+		LastRead:  rc.LastRead,
+		LatestTS:  extractLatestTS(rc.Latest),
+	}
+}
+
+// ListConversations fetches channels/DMs via users.conversations with pagination.
+func (c *Client) ListConversations(ctx context.Context) ([]store.Channel, error) {
+	var all []store.Channel
+	cursor := ""
+	for {
+		params := url.Values{
+			"types":            {"public_channel,private_channel,mpim,im"},
+			"exclude_archived": {"true"},
+			"limit":            {"200"},
+		}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		var resp struct {
+			Channels         []rawChannel `json:"channels"`
+			ResponseMetadata struct {
+				NextCursor string `json:"next_cursor"`
+			} `json:"response_metadata"`
+		}
+		if err := c.postForm(ctx, "users.conversations", params, &resp); err != nil {
+			return nil, err
+		}
+		for _, rc := range resp.Channels {
+			all = append(all, convertRawChannel(c.teamID, rc, false, false))
+		}
+		cursor = resp.ResponseMetadata.NextCursor
+		if cursor == "" {
+			break
+		}
+	}
+	return all, nil
+}
+
+// ChannelCount represents unread/mention counts from client.counts.
+type ChannelCount struct {
+	ID           string `json:"id"`
+	LastRead     string `json:"last_read"`
+	Latest       string `json:"latest"`
+	HasUnreads   bool   `json:"has_unreads"`
+	MentionCount int    `json:"mention_count"`
+	DMCount      int    `json:"dm_count"`
+}
+
+// CountsResult aggregates workspace-wide unread counts.
+type CountsResult struct {
+	Channels []ChannelCount
+	MPIMs    []ChannelCount
+	IMs      []ChannelCount
+}
+
+// ClientCounts fetches exact workspace-wide unread and mention counts via client.counts.
+func (c *Client) ClientCounts(ctx context.Context) (CountsResult, error) {
+	var raw struct {
+		Channels []ChannelCount `json:"channels"`
+		MPIMs    []ChannelCount `json:"mpims"`
+		IMs      []ChannelCount `json:"ims"`
+	}
+	params := url.Values{
+		"thread_counts_by_channel": {"true"},
+		"org_wide_aware":           {"true"},
+	}
+	if err := c.postForm(ctx, "client.counts", params, &raw); err != nil {
+		return CountsResult{}, err
+	}
+	return CountsResult{
+		Channels: raw.Channels,
+		MPIMs:    raw.MPIMs,
+		IMs:      raw.IMs,
+	}, nil
+}
+
+// ListEmojis fetches custom workspace emojis and aliases via emoji.list.
+func (c *Client) ListEmojis(ctx context.Context) ([]store.CustomEmoji, error) {
+	var resp struct {
+		Emoji map[string]string `json:"emoji"`
+	}
+	if err := c.postForm(ctx, "emoji.list", nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]store.CustomEmoji, 0, len(resp.Emoji))
+	for name, val := range resp.Emoji {
+		ce := store.CustomEmoji{
+			TeamID: c.teamID,
+			Name:   name,
+		}
+		if strings.HasPrefix(val, "alias:") {
+			ce.AliasFor = strings.TrimPrefix(val, "alias:")
+		} else {
+			ce.URL = val
+		}
+		out = append(out, ce)
+	}
+	return out, nil
+}
+
+// ListUsers paginates users.list for the workspace.
+func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
+	var all []store.User
+	cursor := ""
+	for {
+		params := url.Values{"limit": {"200"}}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		var resp struct {
+			Members []struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				RealName string `json:"real_name"`
+				IsBot    bool   `json:"is_bot"`
+				Deleted  bool   `json:"deleted"`
+				Profile  struct {
+					DisplayName string `json:"display_name"`
+					RealName    string `json:"real_name"`
+					Title       string `json:"title"`
+					StatusText  string `json:"status_text"`
+					StatusEmoji string `json:"status_emoji"`
+					Image72     string `json:"image_72"`
+				} `json:"profile"`
+			} `json:"members"`
+			ResponseMetadata struct {
+				NextCursor string `json:"next_cursor"`
+			} `json:"response_metadata"`
+		}
+		if err := c.postForm(ctx, "users.list", params, &resp); err != nil {
+			return nil, err
+		}
+		for _, m := range resp.Members {
+			realName := m.RealName
+			if realName == "" {
+				realName = m.Profile.RealName
+			}
+			all = append(all, store.User{
+				TeamID:      c.teamID,
+				ID:          m.ID,
+				Name:        m.Name,
+				RealName:    realName,
+				DisplayName: m.Profile.DisplayName,
+				Title:       m.Profile.Title,
+				StatusText:  m.Profile.StatusText,
+				StatusEmoji: m.Profile.StatusEmoji,
+				AvatarURL:   m.Profile.Image72,
+				IsBot:       m.IsBot,
+				Deleted:     m.Deleted,
+			})
+		}
+		cursor = resp.ResponseMetadata.NextCursor
+		if cursor == "" {
+			break
+		}
+	}
+	return all, nil
+}
+
+type rawMessage struct {
+	Type        string `json:"type"`
+	Subtype     string `json:"subtype"`
+	TS          string `json:"ts"`
+	ThreadTS    string `json:"thread_ts"`
+	User        string `json:"user"`
+	BotID       string `json:"bot_id"`
+	Username    string `json:"username"`
+	BotProfile  *struct {
+		Name string `json:"name"`
+	} `json:"bot_profile"`
+	Text        string `json:"text"`
+	ReplyCount  int    `json:"reply_count"`
+	LatestReply string `json:"latest_reply"`
+	Edited      *struct {
+		TS string `json:"ts"`
+	} `json:"edited"`
+	Reactions   []store.Reaction       `json:"reactions"`
+	Files       []store.FileAttachment `json:"files"`
+	Attachments []store.Attachment     `json:"attachments"`
+	Blocks      []json.RawMessage      `json:"blocks"`
+}
+
+func convertRawMessage(teamID, channelID string, rm rawMessage) store.Message {
+	editedTS := ""
+	if rm.Edited != nil {
+		editedTS = rm.Edited.TS
+	}
+	username := rm.Username
+	if username == "" && rm.BotProfile != nil && rm.BotProfile.Name != "" {
+		username = rm.BotProfile.Name
+	}
+	return store.Message{
+		TeamID:      teamID,
+		ChannelID:   channelID,
+		TS:          rm.TS,
+		ThreadTS:    rm.ThreadTS,
+		UserID:      rm.User,
+		BotID:       rm.BotID,
+		Username:    username,
+		Text:        rm.Text,
+		Subtype:     rm.Subtype,
+		EditedTS:    editedTS,
+		ReplyCount:  rm.ReplyCount,
+		LatestReply: rm.LatestReply,
+		Reactions:   rm.Reactions,
+		Files:       rm.Files,
+		Attachments: rm.Attachments,
+		Blocks:      rm.Blocks,
+	}
+}
+
+// ConversationsHistory fetches recent messages for a channel.
+func (c *Client) ConversationsHistory(ctx context.Context, channelID, oldest string, limit int) ([]store.Message, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	params := url.Values{
+		"channel": {channelID},
+		"limit":   {strconv.Itoa(limit)},
+	}
+	if oldest != "" {
+		params.Set("oldest", oldest)
+	}
+	var resp struct {
+		Messages []rawMessage `json:"messages"`
+	}
+	if err := c.postForm(ctx, "conversations.history", params, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]store.Message, 0, len(resp.Messages))
+	for _, rm := range resp.Messages {
+		out = append(out, convertRawMessage(c.teamID, channelID, rm))
+	}
+	return out, nil
+}
+
+// ConversationsReplies fetches all messages in a thread.
+func (c *Client) ConversationsReplies(ctx context.Context, channelID, threadTS string, limit int) ([]store.Message, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	params := url.Values{
+		"channel": {channelID},
+		"ts":      {threadTS},
+		"limit":   {strconv.Itoa(limit)},
+	}
+	var resp struct {
+		Messages []rawMessage `json:"messages"`
+	}
+	if err := c.postForm(ctx, "conversations.replies", params, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]store.Message, 0, len(resp.Messages))
+	for _, rm := range resp.Messages {
+		out = append(out, convertRawMessage(c.teamID, channelID, rm))
+	}
+	return out, nil
+}
+
+// PostMessage posts a message (or thread reply) as the authenticated user.
+func (c *Client) PostMessage(ctx context.Context, channelID, text, threadTS string, broadcast bool) (store.Message, error) {
+	params := url.Values{
+		"channel": {channelID},
+		"text":    {text},
+	}
+	if threadTS != "" {
+		params.Set("thread_ts", threadTS)
+		if broadcast {
+			params.Set("reply_broadcast", "true")
+		}
+	}
+	var resp struct {
+		Channel string     `json:"channel"`
+		TS      string     `json:"ts"`
+		Message rawMessage `json:"message"`
+	}
+	if err := c.postForm(ctx, "chat.postMessage", params, &resp); err != nil {
+		return store.Message{}, err
+	}
+	msg := convertRawMessage(c.teamID, channelID, resp.Message)
+	if msg.TS == "" {
+		msg.TS = resp.TS
+	}
+	if msg.Text == "" {
+		msg.Text = text
+	}
+	if msg.ThreadTS == "" {
+		msg.ThreadTS = threadTS
+	}
+	return msg, nil
+}
+
+// UpdateMessage edits an existing message.
+func (c *Client) UpdateMessage(ctx context.Context, channelID, ts, text string) error {
+	return c.postForm(ctx, "chat.update", url.Values{
+		"channel": {channelID},
+		"ts":      {ts},
+		"text":    {text},
+	}, nil)
+}
+
+// DeleteMessage deletes a message.
+func (c *Client) DeleteMessage(ctx context.Context, channelID, ts string) error {
+	return c.postForm(ctx, "chat.delete", url.Values{
+		"channel": {channelID},
+		"ts":      {ts},
+	}, nil)
+}
+
+// AddReaction adds an emoji reaction to a message.
+func (c *Client) AddReaction(ctx context.Context, channelID, ts, emoji string) error {
+	emoji = strings.Trim(emoji, ":")
+	return c.postForm(ctx, "reactions.add", url.Values{
+		"channel":   {channelID},
+		"timestamp": {ts},
+		"name":      {emoji},
+	}, nil)
+}
+
+// RemoveReaction removes an emoji reaction from a message.
+func (c *Client) RemoveReaction(ctx context.Context, channelID, ts, emoji string) error {
+	emoji = strings.Trim(emoji, ":")
+	return c.postForm(ctx, "reactions.remove", url.Values{
+		"channel":   {channelID},
+		"timestamp": {ts},
+		"name":      {emoji},
+	}, nil)
+}
+
+// MarkConversation moves the read cursor for a channel or DM.
+func (c *Client) MarkConversation(ctx context.Context, channelID, ts string) error {
+	return c.postForm(ctx, "conversations.mark", url.Values{
+		"channel": {channelID},
+		"ts":      {ts},
+	}, nil)
+}
+
+// SetChannelMuted mutes or unmutes a channel in Slack via users.prefs.get + users.prefs.set.
+func (c *Client) SetChannelMuted(ctx context.Context, channelID string, muted bool) error {
+	var prefsResp struct {
+		Prefs struct {
+			MutedChannels string `json:"muted_channels"`
+		} `json:"prefs"`
+	}
+	if err := c.postForm(ctx, "users.prefs.get", nil, &prefsResp); err != nil {
+		return err
+	}
+	existing := strings.Split(prefsResp.Prefs.MutedChannels, ",")
+	seen := make(map[string]bool, len(existing)+1)
+	var updated []string
+	for _, id := range existing {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		if id == channelID && !muted {
+			continue
+		}
+		seen[id] = true
+		updated = append(updated, id)
+	}
+	if muted && !seen[channelID] {
+		updated = append(updated, channelID)
+	}
+	return c.postForm(ctx, "users.prefs.set", url.Values{
+		"name":  {"muted_channels"},
+		"value": {strings.Join(updated, ",")},
+	}, nil)
+}
+
+// SearchMessages calls Slack's server-side search.messages API.
+func (c *Client) SearchMessages(ctx context.Context, query string, count int) ([]store.Message, error) {
+	if count <= 0 {
+		count = 20
+	}
+	params := url.Values{
+		"query":    {query},
+		"count":    {strconv.Itoa(count)},
+		"sort":     {"timestamp"},
+		"sort_dir": {"desc"},
+	}
+	var resp struct {
+		Messages struct {
+			Matches []struct {
+				TS       string `json:"ts"`
+				User     string `json:"user"`
+				Username string `json:"username"`
+				Text     string `json:"text"`
+				Channel  struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"channel"`
+			} `json:"matches"`
+		} `json:"messages"`
+	}
+	if err := c.postForm(ctx, "search.messages", params, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]store.Message, 0, len(resp.Messages.Matches))
+	for _, m := range resp.Messages.Matches {
+		out = append(out, store.Message{
+			TeamID:     c.teamID,
+			ChannelID:  m.Channel.ID,
+			TS:         m.TS,
+			UserID:     m.User,
+			Username:   m.Username,
+			AuthorName: m.Username,
+			Text:       m.Text,
+		})
+	}
+	return out, nil
+}
+
+// UploadFile uploads a local file into a Slack channel/thread using the v2 external upload API.
+func (c *Client) UploadFile(ctx context.Context, channelID, threadTS, filePath, comment string) (string, error) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return "", fmt.Errorf("read file: %w", err)
+	}
+	filename := filepath.Base(filePath)
+
+	var urlResp struct {
+		UploadURL string `json:"upload_url"`
+		FileID    string `json:"file_id"`
+	}
+	if err := c.postForm(ctx, "files.getUploadURLExternal", url.Values{
+		"filename": {filename},
+		"length":   {strconv.Itoa(len(data))},
+	}, &urlResp); err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlResp.UploadURL, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	upResp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("upload bytes: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, upResp.Body)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode >= 400 {
+		return "", fmt.Errorf("upload bytes: HTTP %d", upResp.StatusCode)
+	}
+
+	filesPayload, _ := json.Marshal([]map[string]string{{
+		"id":    urlResp.FileID,
+		"title": filename,
+	}})
+	completeParams := url.Values{
+		"files":      {string(filesPayload)},
+		"channel_id": {channelID},
+	}
+	if threadTS != "" {
+		completeParams.Set("thread_ts", threadTS)
+	}
+	if comment != "" {
+		completeParams.Set("initial_comment", comment)
+	}
+	if err := c.postForm(ctx, "files.completeUploadExternal", completeParams, nil); err != nil {
+		return "", err
+	}
+	return urlResp.FileID, nil
+}
+
+// DownloadFile downloads a private Slack file URL to destPath using the session credentials.
+func (c *Client) DownloadFile(ctx context.Context, rawURL, destPath string) error {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	c.applyHeaders(req)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("download %s: HTTP %d", rawURL, resp.StatusCode)
+	}
+	tmp := destPath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, resp.Body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, destPath)
+}
+
+// GetWebSocketURL resolves the real-time WebSocket URL for this workspace session.
+// It tries Slack's modern client.getWebSocketURL first and falls back to rtm.connect.
+func (c *Client) GetWebSocketURL(ctx context.Context) (string, error) {
+	var modern struct {
+		PrimaryURL string `json:"primary_websocket_url"`
+		URL        string `json:"url"`
+	}
+	params := url.Values{"batch_presence_aware": {"1"}}
+	if c.teamID != "" {
+		params.Set("team_id", c.teamID)
+	}
+	if err := c.postForm(ctx, "client.getWebSocketURL", params, &modern); err == nil {
+		wsURL := modern.PrimaryURL
+		if wsURL == "" {
+			wsURL = modern.URL
+		}
+		if wsURL != "" {
+			return appendWSParams(wsURL, c.token), nil
+		}
+	} else if errors.Is(err, ErrAuthExpired) {
+		return "", err
+	}
+
+	var rtm struct {
+		URL string `json:"url"`
+	}
+	if err := c.postForm(ctx, "rtm.connect", url.Values{"batch_presence_aware": {"1"}}, &rtm); err != nil {
+		return "", err
+	}
+	if rtm.URL == "" {
+		return "", errors.New("slack returned empty websocket URL")
+	}
+	return rtm.URL, nil
+}
+
+func appendWSParams(rawURL, token string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	if q.Get("token") == "" && token != "" {
+		q.Set("token", token)
+	}
+	if q.Get("batch_presence_aware") == "" {
+		q.Set("batch_presence_aware", "1")
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}

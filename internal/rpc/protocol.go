@@ -1,0 +1,179 @@
+package rpc
+
+import (
+	"encoding/json"
+
+	"github.com/kvkenyon/slack-rex/internal/store"
+)
+
+// Request is a single newline-delimited JSON-RPC call over the local Unix socket.
+type Request struct {
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
+}
+
+// Response is returned for every unary RPC call.
+type Response struct {
+	OK     bool            `json:"ok"`
+	Error  string          `json:"error,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+}
+
+// Event is pushed over a `subscribe` stream whenever Slack or local state changes.
+type Event struct {
+	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction | inbox_changed | typing | connected | auth_error | draft_changed
+	TeamID    string         `json:"team_id,omitempty"`
+	ChannelID string         `json:"channel_id,omitempty"`
+	TS        string         `json:"ts,omitempty"`
+	UserID    string         `json:"user_id,omitempty"`
+	Message   *store.Message `json:"message,omitempty"`
+	Error     string         `json:"error,omitempty"`
+}
+
+// StatusResult describes daemon health and connected workspaces.
+type StatusResult struct {
+	PID        int               `json:"pid"`
+	Workspaces []WorkspaceStatus `json:"workspaces"`
+	Unread     int               `json:"unread_count"`
+	Mentions   int               `json:"mention_count"`
+}
+
+// WorkspaceStatus reports per-workspace connection health.
+type WorkspaceStatus struct {
+	TeamID    string `json:"team_id"`
+	TeamName  string `json:"team_name"`
+	UserID    string `json:"user_id"`
+	Connected bool   `json:"connected"`
+	AuthError string `json:"auth_error,omitempty"`
+}
+
+// InboxParams filters inbox queries.
+type InboxParams struct {
+	TeamID       string `json:"team_id,omitempty"`
+	IncludeMuted bool   `json:"include_muted,omitempty"`
+}
+
+// ChannelsParams filters channel listings.
+type ChannelsParams struct {
+	TeamID string `json:"team_id,omitempty"`
+}
+
+// UsersParams filters user listings.
+type UsersParams struct {
+	TeamID string `json:"team_id,omitempty"`
+}
+
+// MessagesParams fetches messages for a channel (or resolves by channel name).
+type MessagesParams struct {
+	TeamID  string `json:"team_id,omitempty"`
+	Channel string `json:"channel"`
+	Limit   int    `json:"limit,omitempty"`
+	Refresh bool   `json:"refresh,omitempty"`
+}
+
+// MessagesResult returns the resolved channel and its messages.
+type MessagesResult struct {
+	Channel  store.Channel   `json:"channel"`
+	Messages []store.Message `json:"messages"`
+}
+
+// ThreadParams fetches replies in a thread.
+type ThreadParams struct {
+	TeamID   string `json:"team_id,omitempty"`
+	Channel  string `json:"channel"`
+	ThreadTS string `json:"thread_ts"`
+	Refresh  bool   `json:"refresh,omitempty"`
+}
+
+// SendParams posts a message or thread reply.
+type SendParams struct {
+	TeamID    string `json:"team_id,omitempty"`
+	Channel   string `json:"channel"`
+	Text      string `json:"text"`
+	ThreadTS  string `json:"thread_ts,omitempty"`
+	Broadcast bool   `json:"broadcast,omitempty"`
+}
+
+// EditParams edits an existing message.
+type EditParams struct {
+	TeamID  string `json:"team_id,omitempty"`
+	Channel string `json:"channel"`
+	TS      string `json:"ts"`
+	Text    string `json:"text"`
+}
+
+// DeleteParams deletes a message.
+type DeleteParams struct {
+	TeamID  string `json:"team_id,omitempty"`
+	Channel string `json:"channel"`
+	TS      string `json:"ts"`
+}
+
+// ReactParams adds or removes an emoji reaction.
+type ReactParams struct {
+	TeamID  string `json:"team_id,omitempty"`
+	Channel string `json:"channel"`
+	TS      string `json:"ts"`
+	Emoji   string `json:"emoji"`
+	Remove  bool   `json:"remove,omitempty"`
+}
+
+// MarkReadParams updates a channel's read cursor.
+type MarkReadParams struct {
+	TeamID    string `json:"team_id,omitempty"`
+	Channel   string `json:"channel"`
+	TS        string `json:"ts,omitempty"`
+	Immediate bool   `json:"immediate,omitempty"`
+}
+
+// MuteParams mutes or unmutes a channel.
+type MuteParams struct {
+	TeamID  string `json:"team_id,omitempty"`
+	Channel string `json:"channel"`
+	Muted   bool   `json:"muted"`
+}
+
+// SearchParams runs local FTS5 or Slack remote search.
+type SearchParams struct {
+	TeamID string `json:"team_id,omitempty"`
+	Query  string `json:"query"`
+	Limit  int    `json:"limit,omitempty"`
+	Remote bool   `json:"remote,omitempty"`
+}
+
+// UploadParams uploads a local file to Slack.
+type UploadParams struct {
+	TeamID   string `json:"team_id,omitempty"`
+	Channel  string `json:"channel"`
+	ThreadTS string `json:"thread_ts,omitempty"`
+	FilePath string `json:"file_path"`
+	Comment  string `json:"comment,omitempty"`
+}
+
+// DownloadParams downloads a Slack private file URL into local cache.
+type DownloadParams struct {
+	TeamID   string `json:"team_id,omitempty"`
+	URL      string `json:"url"`
+	Filename string `json:"filename,omitempty"`
+}
+
+// DownloadResult returns the local path of a downloaded Slack file.
+type DownloadResult struct {
+	Path string `json:"path"`
+}
+
+// DraftSetParams creates or updates a staged draft.
+type DraftSetParams struct {
+	TeamID   string `json:"team_id,omitempty"`
+	Channel  string `json:"channel"`
+	ThreadTS string `json:"thread_ts,omitempty"`
+	Text     string `json:"text"`
+	Source   string `json:"source,omitempty"`
+}
+
+// DraftDeleteParams deletes a staged draft.
+type DraftDeleteParams struct {
+	TeamID   string `json:"team_id,omitempty"`
+	Channel  string `json:"channel"`
+	ThreadTS string `json:"thread_ts,omitempty"`
+}

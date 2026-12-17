@@ -1,0 +1,96 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/kvkenyon/slack-rex/internal/auth"
+	"github.com/kvkenyon/slack-rex/internal/config"
+	"github.com/kvkenyon/slack-rex/internal/rpc"
+	"github.com/kvkenyon/slack-rex/internal/slack"
+	"github.com/kvkenyon/slack-rex/internal/store"
+)
+
+type mockRT struct{ h http.Handler }
+
+func (m mockRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	m.h.ServeHTTP(rec, r)
+	return rec.Result(), nil
+}
+
+func TestDaemonRPCEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		DataDir:     dir,
+		DBPath:      filepath.Join(dir, "cache.db"),
+		SocketPath:  filepath.Join(dir, "daemon.sock"),
+		FilesDir:    filepath.Join(dir, "files"),
+		FallbackKey: filepath.Join(dir, "credentials.json"),
+	}
+	st, err := store.Open(paths.DBPath)
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertWorkspace(store.Workspace{TeamID: "T1", Name: "Acme", UserID: "U1", UserName: "kevin"})
+	_ = st.UpsertUsers([]store.User{{TeamID: "T1", ID: "U2", Name: "alice", DisplayName: "Alice"}})
+	_ = st.UpsertChannels([]store.Channel{{TeamID: "T1", ID: "D1", Kind: "dm", DMUserID: "U2", UnreadCount: 1, LatestTS: "1700.1"}})
+	_ = st.UpsertMessage(store.Message{TeamID: "T1", ChannelID: "D1", TS: "1700.1", UserID: "U2", Text: "Hey are you free?"})
+
+	mockSlack := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chat.postMessage":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "channel": "D1", "ts": "1700.2",
+				"message": map[string]any{"ts": "1700.2", "text": "Yep, free now!", "user": "U1"},
+			})
+		case "/conversations.mark":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		}
+	})
+
+	cl := slack.NewClient("T1", "xoxc-test", "xoxd-test")
+	cl.SetBaseURL("https://mock.slack.test")
+	cl.SetHTTPClient(&http.Client{Transport: mockRT{h: mockSlack}})
+
+	d := New(paths, config.DefaultConfig(), auth.NewFileStore(paths.FallbackKey), st)
+	d.workspaces["T1"] = &workspaceRuntime{
+		creds:     auth.WorkspaceCredentials{TeamID: "T1", TeamName: "Acme", UserID: "U1"},
+		client:    cl,
+		connected: true,
+	}
+
+	ctx := context.Background()
+
+	// 1. Stage an agent draft and verify it appears in inbox
+	rawDraft, _ := json.Marshal(rpc.DraftSetParams{TeamID: "T1", Channel: "@alice", Text: "Yep, free now!", Source: "agent"})
+	if _, err := d.handleRPC(ctx, "draft_set", rawDraft); err != nil {
+		t.Fatalf("draft_set: %v", err)
+	}
+	inboxAny, err := d.handleRPC(ctx, "inbox", nil)
+	if err != nil {
+		t.Fatalf("inbox: %v", err)
+	}
+	inbox := inboxAny.([]store.InboxItem)
+	if len(inbox) != 1 || inbox[0].DraftText != "Yep, free now!" {
+		t.Fatalf("expected inbox item with draft, got %+v", inbox)
+	}
+
+	// 2. Sending clears both the staged draft and unread count
+	rawSend, _ := json.Marshal(rpc.SendParams{TeamID: "T1", Channel: "@alice", Text: "Yep, free now!"})
+	if _, err := d.handleRPC(ctx, "send", rawSend); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	inboxAny, _ = d.handleRPC(ctx, "inbox", nil)
+	if len(inboxAny.([]store.InboxItem)) != 0 {
+		t.Fatalf("expected inbox zero after send, got %+v", inboxAny)
+	}
+}

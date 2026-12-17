@@ -1,0 +1,68 @@
+package rex
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kvkenyon/slack-rex/internal/rpc"
+	"github.com/kvkenyon/slack-rex/internal/store"
+)
+
+func TestEncodeStatusAndTracker(t *testing.T) {
+	var buf bytes.Buffer
+	tr := NewStatusTracker(&buf)
+
+	items := []store.InboxItem{
+		{TeamID: "T1", ChannelID: "D1", ChannelName: "@Alice", Kind: "dm", Priority: "dm", UnreadCount: 2, Preview: "Hey\nthere!"},
+		{TeamID: "T1", ChannelID: "C9", ChannelName: "#noise", Kind: "channel", Priority: "unread", UnreadCount: 5, Preview: "chatter"},
+	}
+	tr.Sync(items, nil)
+
+	out := buf.String()
+	if !strings.Contains(out, "\x1b]7501;state=blocked:id=dm/T1/D1:kind=question:app=slack:") {
+		t.Fatalf("missing blocked DM OSC 7501 sequence: %q", out)
+	}
+	if strings.Contains(out, "C9") {
+		t.Fatalf("noisy non-mention channel should not emit blocked status: %q", out)
+	}
+	// Verify base64 message had newline sanitized to space.
+	wantMsg := base64.StdEncoding.EncodeToString([]byte("Hey there!"))
+	if !strings.Contains(out, "msg="+wantMsg) {
+		t.Fatalf("expected sanitized msg %q in %q", wantMsg, out)
+	}
+
+	// Clearing inbox should emit state=clear for dm/T1/D1.
+	buf.Reset()
+	tr.Sync(nil, []rpc.WorkspaceStatus{{TeamID: "T1", TeamName: "Acme", AuthError: "expired"}})
+	out2 := buf.String()
+	if !strings.Contains(out2, "\x1b]7501;state=clear:id=dm/T1/D1\x1b\\") {
+		t.Fatalf("expected clear sequence for resolved DM: %q", out2)
+	}
+	if !strings.Contains(out2, "state=blocked:id=auth/T1:kind=auth:app=slack:") {
+		t.Fatalf("expected auth blocked sequence: %q", out2)
+	}
+}
+
+func TestEncodeResumeMAC(t *testing.T) {
+	now := time.Unix(1795543200, 0)
+	seq := EncodeResume(1234, now, []string{"slack-rex", "tui"}, "/tmp", "secret-token")
+	if !strings.HasPrefix(seq, "\x1b]7577;") || !strings.HasSuffix(seq, "\x1b\\") {
+		t.Fatalf("malformed OSC 7577: %q", seq)
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(seq, "\x1b]7577;"), "\x1b\\")
+	idx := strings.LastIndex(inner, ":mac=")
+	if idx == -1 {
+		t.Fatalf("missing :mac= suffix: %q", inner)
+	}
+	body := inner[:idx]
+	gotMAC := inner[idx+5:]
+	want := sha256.Sum256([]byte(body + ":secret-token"))
+	if gotMAC != hex.EncodeToString(want[:]) {
+		t.Fatalf("MAC mismatch: got %s want %x", gotMAC, want)
+	}
+}

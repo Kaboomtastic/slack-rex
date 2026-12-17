@@ -1,0 +1,725 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kvkenyon/slack-rex/internal/auth"
+	"github.com/kvkenyon/slack-rex/internal/config"
+	"github.com/kvkenyon/slack-rex/internal/rpc"
+	"github.com/kvkenyon/slack-rex/internal/slack"
+	"github.com/kvkenyon/slack-rex/internal/store"
+)
+
+type workspaceRuntime struct {
+	creds     auth.WorkspaceCredentials
+	client    *slack.Client
+	stream    *slack.Stream
+	connected bool
+	authErr   string
+}
+
+type pendingMark struct {
+	teamID    string
+	channelID string
+	ts        string
+	timer     *time.Timer
+}
+
+// Daemon owns all Slack workspace connections, SQLite cache, and the local RPC server.
+type Daemon struct {
+	paths     config.Paths
+	cfg       config.Config
+	authStore auth.Store
+	store     *store.Store
+	rpcServer *rpc.Server
+
+	mu         sync.RWMutex
+	workspaces map[string]*workspaceRuntime
+	markQueue  map[string]*pendingMark
+}
+
+// New constructs a Daemon ready to Run.
+func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.Store) *Daemon {
+	d := &Daemon{
+		paths:      paths,
+		cfg:        cfg,
+		authStore:  authStore,
+		store:      st,
+		workspaces: make(map[string]*workspaceRuntime),
+		markQueue:  make(map[string]*pendingMark),
+	}
+	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
+	return d
+}
+
+// Run starts all configured Slack workspace streams and serves the Unix socket RPC until ctx cancels.
+func (d *Daemon) Run(ctx context.Context) error {
+	if err := d.paths.EnsureDirs(); err != nil {
+		return err
+	}
+	_ = os.WriteFile(d.paths.PIDPath, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	defer os.Remove(d.paths.PIDPath)
+
+	credsList, err := d.authStore.List()
+	if err != nil {
+		log.Printf("daemon: warning reading credentials: %v", err)
+	}
+	for _, creds := range credsList {
+		d.startWorkspace(ctx, creds)
+	}
+
+	// Periodic lightweight count reconciliation every 3 minutes in case a WS frame was missed.
+	go func() {
+		ticker := time.NewTicker(3 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				d.syncAllCounts(ctx)
+			}
+		}
+	}()
+
+	log.Printf("slack-rex daemon listening on %s (%d workspace(s))", d.paths.SocketPath, len(credsList))
+	return d.rpcServer.Serve(ctx)
+}
+
+func (d *Daemon) startWorkspace(ctx context.Context, creds auth.WorkspaceCredentials) {
+	cl := slack.NewClient(creds.TeamID, creds.Token, creds.Cookie)
+	if creds.TeamURL != "" {
+		// Standard slack.com/api/ works across workspaces, keeping TeamURL as fallback metadata.
+	}
+	rt := &workspaceRuntime{
+		creds:  creds,
+		client: cl,
+	}
+	rt.stream = slack.NewStream(cl, d.onSlackEvent, func(syncCtx context.Context) {
+		d.syncWorkspace(syncCtx, rt)
+	})
+
+	d.mu.Lock()
+	d.workspaces[creds.TeamID] = rt
+	d.mu.Unlock()
+
+	// Seed workspace record immediately so CLI knows about it even before boot completes.
+	_ = d.store.UpsertWorkspace(store.Workspace{
+		TeamID:   creds.TeamID,
+		Name:     creds.TeamName,
+		Domain:   creds.TeamDomain,
+		UserID:   creds.UserID,
+		UserName: creds.UserName,
+	})
+
+	go func() {
+		d.syncWorkspace(ctx, rt)
+		rt.stream.Run(ctx)
+	}()
+}
+
+func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
+	boot, err := rt.client.Boot(ctx)
+	if err != nil {
+		if errors.Is(err, slack.ErrAuthExpired) {
+			d.setAuthError(rt.creds.TeamID, err.Error())
+		} else {
+			log.Printf("daemon: boot %s failed: %v", rt.creds.TeamName, err)
+		}
+		return
+	}
+	d.clearAuthError(rt.creds.TeamID)
+	if boot.Workspace.TeamID != "" {
+		_ = d.store.UpsertWorkspace(boot.Workspace)
+	}
+	if len(boot.Channels) > 0 {
+		_ = d.store.UpsertChannels(boot.Channels)
+	}
+
+	// Hydrate user directory (for DM display names and @mentions).
+	if users, err := rt.client.ListUsers(ctx); err == nil && len(users) > 0 {
+		_ = d.store.UpsertUsers(users)
+	}
+
+	// Hydrate custom workspace emojis & aliases.
+	if emojis, err := rt.client.ListEmojis(ctx); err == nil && len(emojis) > 0 {
+		_ = d.store.UpsertEmojis(emojis)
+	}
+
+	d.syncCounts(ctx, rt)
+	d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: rt.creds.TeamID})
+}
+
+func (d *Daemon) syncAllCounts(ctx context.Context) {
+	d.mu.RLock()
+	rts := make([]*workspaceRuntime, 0, len(d.workspaces))
+	for _, rt := range d.workspaces {
+		rts = append(rts, rt)
+	}
+	d.mu.RUnlock()
+	for _, rt := range rts {
+		d.syncCounts(ctx, rt)
+	}
+}
+
+func (d *Daemon) syncCounts(ctx context.Context, rt *workspaceRuntime) {
+	counts, err := rt.client.ClientCounts(ctx)
+	if err != nil {
+		if errors.Is(err, slack.ErrAuthExpired) {
+			d.setAuthError(rt.creds.TeamID, err.Error())
+		}
+		return
+	}
+	apply := func(list []slack.ChannelCount, isDM bool) {
+		for _, cc := range list {
+			unread := cc.DMCount
+			if unread == 0 && cc.HasUnreads {
+				unread = 1
+			}
+			if cc.MentionCount > unread {
+				unread = cc.MentionCount
+			}
+			mentions := cc.MentionCount
+			if isDM && cc.DMCount > 0 && mentions == 0 {
+				// Keep DMs tracked via unread_count; Inbox prioritizes dm kind directly.
+			}
+			_ = d.store.UpdateChannelCounts(rt.creds.TeamID, cc.ID, cc.LastRead, cc.Latest, unread, mentions)
+		}
+	}
+	apply(counts.Channels, false)
+	apply(counts.MPIMs, true)
+	apply(counts.IMs, true)
+}
+
+func (d *Daemon) setAuthError(teamID, msg string) {
+	d.mu.Lock()
+	if rt, ok := d.workspaces[teamID]; ok {
+		rt.connected = false
+		rt.authErr = msg
+	}
+	d.mu.Unlock()
+	d.rpcServer.Broadcast(rpc.Event{Type: "auth_error", TeamID: teamID, Error: msg})
+}
+
+func (d *Daemon) clearAuthError(teamID string) {
+	d.mu.Lock()
+	if rt, ok := d.workspaces[teamID]; ok {
+		rt.authErr = ""
+	}
+	d.mu.Unlock()
+}
+
+func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
+	switch ev.Type {
+	case "connected":
+		d.mu.Lock()
+		if rt, ok := d.workspaces[ev.TeamID]; ok {
+			rt.connected = true
+			rt.authErr = ""
+		}
+		d.mu.Unlock()
+		d.rpcServer.Broadcast(rpc.Event{Type: "connected", TeamID: ev.TeamID})
+
+	case "auth_error":
+		d.setAuthError(ev.TeamID, ev.Error)
+
+	case "message":
+		if ev.Message == nil {
+			return
+		}
+		_ = d.store.UpsertMessage(*ev.Message)
+
+		selfID := d.selfUserID(ev.TeamID)
+		if ev.UserID != "" && ev.UserID != selfID {
+			isMention := containsMention(ev.Message.Text, selfID)
+			_ = d.store.IncrementUnread(ev.TeamID, ev.ChannelID, ev.TS, isMention)
+			d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+		}
+		d.rpcServer.Broadcast(rpc.Event{
+			Type:      "message",
+			TeamID:    ev.TeamID,
+			ChannelID: ev.ChannelID,
+			TS:        ev.TS,
+			UserID:    ev.UserID,
+			Message:   ev.Message,
+		})
+
+	case "message_changed":
+		if ev.Message != nil {
+			_ = d.store.UpsertMessage(*ev.Message)
+			d.rpcServer.Broadcast(rpc.Event{
+				Type:      "message_changed",
+				TeamID:    ev.TeamID,
+				ChannelID: ev.ChannelID,
+				TS:        ev.TS,
+				Message:   ev.Message,
+			})
+		}
+
+	case "message_deleted":
+		_ = d.store.DeleteMessage(ev.TeamID, ev.ChannelID, ev.TS)
+		d.rpcServer.Broadcast(rpc.Event{
+			Type:      "message_deleted",
+			TeamID:    ev.TeamID,
+			ChannelID: ev.ChannelID,
+			TS:        ev.TS,
+		})
+
+	case "reaction_added", "reaction_removed":
+		_ = d.store.UpdateReaction(ev.TeamID, ev.ChannelID, ev.TS, ev.Emoji, ev.UserID, ev.Type == "reaction_added")
+		d.rpcServer.Broadcast(rpc.Event{
+			Type:      "reaction",
+			TeamID:    ev.TeamID,
+			ChannelID: ev.ChannelID,
+			TS:        ev.TS,
+			UserID:    ev.UserID,
+		})
+
+	case "marked":
+		_ = d.store.MarkChannelRead(ev.TeamID, ev.ChannelID, ev.TS)
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+
+	case "typing":
+		d.rpcServer.Broadcast(rpc.Event{
+			Type:      "typing",
+			TeamID:    ev.TeamID,
+			ChannelID: ev.ChannelID,
+			UserID:    ev.UserID,
+		})
+	}
+}
+
+func (d *Daemon) selfUserID(teamID string) string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if rt, ok := d.workspaces[teamID]; ok {
+		return rt.creds.UserID
+	}
+	return ""
+}
+
+func containsMention(text, selfUserID string) bool {
+	if selfUserID != "" && strings.Contains(text, "<@"+selfUserID+">") {
+		return true
+	}
+	if strings.Contains(text, "<!here>") || strings.Contains(text, "<!channel>") || strings.Contains(text, "<!everyone>") {
+		return true
+	}
+	return false
+}
+
+func (d *Daemon) getRuntime(teamID string) (*workspaceRuntime, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if teamID != "" {
+		rt, ok := d.workspaces[teamID]
+		if !ok {
+			return nil, fmt.Errorf("workspace %q not connected", teamID)
+		}
+		return rt, nil
+	}
+	if d.cfg.DefaultTeamID != "" {
+		if rt, ok := d.workspaces[d.cfg.DefaultTeamID]; ok {
+			return rt, nil
+		}
+	}
+	for _, rt := range d.workspaces {
+		return rt, nil
+	}
+	return nil, errors.New("no Slack workspaces configured; run `slack-rex auth` first")
+}
+
+func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	switch method {
+	case "status":
+		d.mu.RLock()
+		ws := make([]rpc.WorkspaceStatus, 0, len(d.workspaces))
+		for _, rt := range d.workspaces {
+			ws = append(ws, rpc.WorkspaceStatus{
+				TeamID:    rt.creds.TeamID,
+				TeamName:  rt.creds.TeamName,
+				UserID:    rt.creds.UserID,
+				Connected: rt.connected,
+				AuthError: rt.authErr,
+			})
+		}
+		d.mu.RUnlock()
+		inbox, _ := d.store.Inbox("", false)
+		unread, mentions := 0, 0
+		for _, it := range inbox {
+			unread += it.UnreadCount
+			mentions += it.MentionCount
+		}
+		return rpc.StatusResult{
+			PID:        os.Getpid(),
+			Workspaces: ws,
+			Unread:     unread,
+			Mentions:   mentions,
+		}, nil
+
+	case "workspaces":
+		return d.store.ListWorkspaces()
+
+	case "inbox":
+		var p rpc.InboxParams
+		_ = json.Unmarshal(raw, &p)
+		return d.store.Inbox(p.TeamID, p.IncludeMuted)
+
+	case "channels":
+		var p rpc.ChannelsParams
+		_ = json.Unmarshal(raw, &p)
+		return d.store.ListChannels(p.TeamID)
+
+	case "users":
+		var p rpc.UsersParams
+		_ = json.Unmarshal(raw, &p)
+		return d.store.ListUsers(p.TeamID)
+
+	case "emojis":
+		var p rpc.UsersParams
+		_ = json.Unmarshal(raw, &p)
+		return d.store.ListEmojis(p.TeamID)
+
+	case "messages":
+		var p rpc.MessagesParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		limit := p.Limit
+		if limit <= 0 {
+			limit = 50
+		}
+		msgs, err := d.store.ListMessages(ch.TeamID, ch.ID, limit)
+		if err != nil {
+			return nil, err
+		}
+		if p.Refresh || len(msgs) == 0 {
+			if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
+				if fetched, ferr := rt.client.ConversationsHistory(ctx, ch.ID, "", limit); ferr == nil {
+					for _, m := range fetched {
+						_ = d.store.UpsertMessage(m)
+					}
+					msgs, _ = d.store.ListMessages(ch.TeamID, ch.ID, limit)
+				}
+			}
+		}
+		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
+
+	case "thread":
+		var p rpc.ThreadParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		msgs, err := d.store.ListThreadReplies(ch.TeamID, ch.ID, p.ThreadTS, 200)
+		if err != nil {
+			return nil, err
+		}
+		if p.Refresh || len(msgs) <= 1 {
+			if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
+				if fetched, ferr := rt.client.ConversationsReplies(ctx, ch.ID, p.ThreadTS, 200); ferr == nil {
+					for _, m := range fetched {
+						_ = d.store.UpsertMessage(m)
+					}
+					msgs, _ = d.store.ListThreadReplies(ch.TeamID, ch.ID, p.ThreadTS, 200)
+				}
+			}
+		}
+		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
+
+	case "send":
+		var p rpc.SendParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		rt, err := d.getRuntime(ch.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		msg, err := rt.client.PostMessage(ctx, ch.ID, p.Text, p.ThreadTS, p.Broadcast)
+		if err != nil {
+			return nil, err
+		}
+		if msg.UserID == "" {
+			msg.UserID = rt.creds.UserID
+		}
+		_ = d.store.UpsertMessage(msg)
+		_ = d.store.DeleteDraft(ch.TeamID, ch.ID, p.ThreadTS)
+		_ = d.store.MarkChannelRead(ch.TeamID, ch.ID, msg.TS)
+		d.scheduleMarkRead(ch.TeamID, ch.ID, msg.TS, false)
+		d.rpcServer.Broadcast(rpc.Event{Type: "message", TeamID: ch.TeamID, ChannelID: ch.ID, TS: msg.TS, Message: &msg})
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		return msg, nil
+
+	case "edit":
+		var p rpc.EditParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		rt, err := d.getRuntime(ch.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		if err := rt.client.UpdateMessage(ctx, ch.ID, p.TS, p.Text); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "delete":
+		var p rpc.DeleteParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		rt, err := d.getRuntime(ch.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		if err := rt.client.DeleteMessage(ctx, ch.ID, p.TS); err != nil {
+			return nil, err
+		}
+		_ = d.store.DeleteMessage(ch.TeamID, ch.ID, p.TS)
+		d.rpcServer.Broadcast(rpc.Event{Type: "message_deleted", TeamID: ch.TeamID, ChannelID: ch.ID, TS: p.TS})
+		return map[string]bool{"ok": true}, nil
+
+	case "react":
+		var p rpc.ReactParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		rt, err := d.getRuntime(ch.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		if p.Remove {
+			err = rt.client.RemoveReaction(ctx, ch.ID, p.TS, p.Emoji)
+		} else {
+			err = rt.client.AddReaction(ctx, ch.ID, p.TS, p.Emoji)
+		}
+		if err != nil {
+			return nil, err
+		}
+		_ = d.store.UpdateReaction(ch.TeamID, ch.ID, p.TS, strings.Trim(p.Emoji, ":"), rt.creds.UserID, !p.Remove)
+		d.rpcServer.Broadcast(rpc.Event{Type: "reaction", TeamID: ch.TeamID, ChannelID: ch.ID, TS: p.TS})
+		return map[string]bool{"ok": true}, nil
+
+	case "mark_read":
+		var p rpc.MarkReadParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		ts := p.TS
+		if ts == "" {
+			ts = ch.LatestTS
+		}
+		if ts == "" {
+			if msgs, _ := d.store.ListMessages(ch.TeamID, ch.ID, 1); len(msgs) > 0 {
+				ts = msgs[len(msgs)-1].TS
+			}
+		}
+		_ = d.store.MarkChannelRead(ch.TeamID, ch.ID, ts)
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		if ts != "" {
+			d.scheduleMarkRead(ch.TeamID, ch.ID, ts, p.Immediate)
+		}
+		return map[string]any{"channel_id": ch.ID, "ts": ts}, nil
+
+	case "mute":
+		var p rpc.MuteParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.store.SetChannelMuted(ch.TeamID, ch.ID, p.Muted); err != nil {
+			return nil, err
+		}
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
+			go func() {
+				mctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_ = rt.client.SetChannelMuted(mctx, ch.ID, p.Muted)
+			}()
+		}
+		return map[string]any{"channel_id": ch.ID, "muted": p.Muted}, nil
+
+	case "search":
+		var p rpc.SearchParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.Remote {
+			rt, err := d.getRuntime(p.TeamID)
+			if err != nil {
+				return nil, err
+			}
+			return rt.client.SearchMessages(ctx, p.Query, p.Limit)
+		}
+		return d.store.SearchLocal(p.TeamID, p.Query, p.Limit)
+
+	case "upload":
+		var p rpc.UploadParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		rt, err := d.getRuntime(ch.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		fileID, err := rt.client.UploadFile(ctx, ch.ID, p.ThreadTS, p.FilePath, p.Comment)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"file_id": fileID}, nil
+
+	case "download":
+		var p rpc.DownloadParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		rt, err := d.getRuntime(p.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		name := filepath.Base(p.Filename)
+		if name == "" || name == "." || name == "/" {
+			name = fmt.Sprintf("slack-%d", time.Now().UnixNano())
+		}
+		dest := filepath.Join(d.paths.FilesDir, name)
+		if _, err := os.Stat(dest); err != nil {
+			if derr := rt.client.DownloadFile(ctx, p.URL, dest); derr != nil {
+				return nil, derr
+			}
+		}
+		return rpc.DownloadResult{Path: dest}, nil
+
+	case "draft_set":
+		var p rpc.DraftSetParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		dObj, err := d.store.UpsertDraft(store.Draft{
+			TeamID:    ch.TeamID,
+			ChannelID: ch.ID,
+			ThreadTS:  p.ThreadTS,
+			Text:      p.Text,
+			Source:    p.Source,
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.rpcServer.Broadcast(rpc.Event{Type: "draft_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		return dObj, nil
+
+	case "draft_list":
+		var p rpc.ChannelsParams
+		_ = json.Unmarshal(raw, &p)
+		return d.store.ListDrafts(p.TeamID)
+
+	case "draft_delete":
+		var p rpc.DraftDeleteParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.store.DeleteDraft(ch.TeamID, ch.ID, p.ThreadTS); err != nil {
+			return nil, err
+		}
+		d.rpcServer.Broadcast(rpc.Event{Type: "draft_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		return map[string]bool{"ok": true}, nil
+
+	case "sync":
+		go d.syncAllCounts(context.Background())
+		return map[string]bool{"ok": true}, nil
+
+	default:
+		return nil, fmt.Errorf("unknown rpc method %q", method)
+	}
+}
+
+func (d *Daemon) scheduleMarkRead(teamID, channelID, ts string, immediate bool) {
+	if immediate {
+		go d.flushMarkRead(teamID, channelID, ts)
+		return
+	}
+	key := teamID + "/" + channelID
+	delay := time.Duration(d.cfg.MarkReadDebounceS) * time.Second
+	if delay <= 0 {
+		delay = 3 * time.Second
+	}
+	d.mu.Lock()
+	if existing, ok := d.markQueue[key]; ok {
+		existing.timer.Stop()
+	}
+	pm := &pendingMark{teamID: teamID, channelID: channelID, ts: ts}
+	pm.timer = time.AfterFunc(delay, func() {
+		d.mu.Lock()
+		delete(d.markQueue, key)
+		d.mu.Unlock()
+		d.flushMarkRead(teamID, channelID, ts)
+	})
+	d.markQueue[key] = pm
+	d.mu.Unlock()
+}
+
+func (d *Daemon) flushMarkRead(teamID, channelID, ts string) {
+	rt, err := d.getRuntime(teamID)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = rt.client.MarkConversation(ctx, channelID, ts)
+}

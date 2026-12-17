@@ -1,0 +1,1110 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Workspace represents a connected Slack workspace.
+type Workspace struct {
+	TeamID    string `json:"team_id"`
+	Name      string `json:"name"`
+	Domain    string `json:"domain,omitempty"`
+	UserID    string `json:"user_id"`
+	UserName  string `json:"user_name,omitempty"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+// Channel represents a Slack channel, private group, DM, or multi-party DM.
+type Channel struct {
+	TeamID       string `json:"team_id"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"` // channel | private | dm | mpim
+	IsPrivate    bool   `json:"is_private"`
+	IsMember     bool   `json:"is_member"`
+	IsMuted      bool   `json:"is_muted"`
+	IsStarred    bool   `json:"is_starred"`
+	DMUserID     string `json:"dm_user_id,omitempty"`
+	Topic        string `json:"topic,omitempty"`
+	Purpose      string `json:"purpose,omitempty"`
+	LastRead     string `json:"last_read,omitempty"`
+	LatestTS     string `json:"latest_ts,omitempty"`
+	UnreadCount  int    `json:"unread_count"`
+	MentionCount int    `json:"mention_count"`
+	UpdatedAt    int64  `json:"updated_at"`
+	// Enriched fields populated on read (not stored directly).
+	DisplayName string `json:"display_name,omitempty"`
+	TeamName    string `json:"team_name,omitempty"`
+}
+
+// User represents a Slack user.
+type User struct {
+	TeamID      string `json:"team_id"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	RealName    string `json:"real_name,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Title       string `json:"title,omitempty"`
+	StatusText  string `json:"status_text,omitempty"`
+	StatusEmoji string `json:"status_emoji,omitempty"`
+	AvatarURL   string `json:"avatar_url,omitempty"`
+	IsBot       bool   `json:"is_bot"`
+	Deleted     bool   `json:"deleted"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+// BestName returns the most human-friendly name for a user.
+func (u User) BestName() string {
+	if u.DisplayName != "" {
+		return u.DisplayName
+	}
+	if u.RealName != "" {
+		return u.RealName
+	}
+	if u.Name != "" {
+		return u.Name
+	}
+	return u.ID
+}
+
+// Reaction represents an emoji reaction on a message.
+type Reaction struct {
+	Name  string   `json:"name"`
+	Count int      `json:"count"`
+	Users []string `json:"users,omitempty"`
+}
+
+// FileAttachment represents a file/image attached to a Slack message.
+type FileAttachment struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	Title              string `json:"title,omitempty"`
+	Mimetype           string `json:"mimetype,omitempty"`
+	Filetype           string `json:"filetype,omitempty"`
+	Size               int64  `json:"size,omitempty"`
+	OriginalW          int    `json:"original_w,omitempty"`
+	OriginalH          int    `json:"original_h,omitempty"`
+	URLPrivate         string `json:"url_private,omitempty"`
+	URLPrivateDownload string `json:"url_private_download,omitempty"`
+	Thumb360           string `json:"thumb_360,omitempty"`
+	Thumb480           string `json:"thumb_480,omitempty"`
+	Thumb720           string `json:"thumb_720,omitempty"`
+	Permalink          string `json:"permalink,omitempty"`
+}
+
+// AttachmentField is a key/value field inside a Slack message attachment.
+type AttachmentField struct {
+	Title string `json:"title,omitempty"`
+	Value string `json:"value,omitempty"`
+	Short bool   `json:"short,omitempty"`
+}
+
+// Attachment represents a Slack message attachment card (GitHub, Linear, Sentry, forwards, unfurls).
+type Attachment struct {
+	Color      string            `json:"color,omitempty"`
+	AuthorName string            `json:"author_name,omitempty"`
+	AuthorLink string            `json:"author_link,omitempty"`
+	Pretext    string            `json:"pretext,omitempty"`
+	Title      string            `json:"title,omitempty"`
+	TitleLink  string            `json:"title_link,omitempty"`
+	Text       string            `json:"text,omitempty"`
+	Fallback   string            `json:"fallback,omitempty"`
+	Footer     string            `json:"footer,omitempty"`
+	ImageURL   string            `json:"image_url,omitempty"`
+	ThumbURL   string            `json:"thumb_url,omitempty"`
+	Fields     []AttachmentField `json:"fields,omitempty"`
+	Blocks     []json.RawMessage `json:"blocks,omitempty"`
+}
+
+// Message represents a single Slack message stored locally.
+type Message struct {
+	TeamID      string            `json:"team_id"`
+	ChannelID   string            `json:"channel_id"`
+	TS          string            `json:"ts"`
+	ThreadTS    string            `json:"thread_ts,omitempty"`
+	UserID      string            `json:"user_id,omitempty"`
+	BotID       string            `json:"bot_id,omitempty"`
+	Username    string            `json:"username,omitempty"`
+	Text        string            `json:"text"`
+	Subtype     string            `json:"subtype,omitempty"`
+	EditedTS    string            `json:"edited_ts,omitempty"`
+	ReplyCount  int               `json:"reply_count,omitempty"`
+	LatestReply string            `json:"latest_reply,omitempty"`
+	Reactions   []Reaction        `json:"reactions,omitempty"`
+	Files       []FileAttachment  `json:"files,omitempty"`
+	Attachments []Attachment      `json:"attachments,omitempty"`
+	Blocks      []json.RawMessage `json:"blocks,omitempty"`
+	CreatedAt   int64             `json:"created_at"`
+	// Enriched on read:
+	AuthorName string `json:"author_name,omitempty"`
+}
+
+// Draft represents a staged (unsent) reply created by the user or an agent.
+type Draft struct {
+	ID        int64  `json:"id"`
+	TeamID    string `json:"team_id"`
+	ChannelID string `json:"channel_id"`
+	ThreadTS  string `json:"thread_ts,omitempty"`
+	Text      string `json:"text"`
+	Source    string `json:"source,omitempty"` // "user" | "agent"
+	CreatedAt int64  `json:"created_at"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+// CustomEmoji represents a workspace-defined Slack emoji or alias from emoji.list.
+type CustomEmoji struct {
+	TeamID   string `json:"team_id"`
+	Name     string `json:"name"`
+	URL      string `json:"url,omitempty"`
+	AliasFor string `json:"alias_for,omitempty"`
+}
+
+// InboxItem is a prioritized unread/attention entry returned for Rex pickers and OSC 7501.
+type InboxItem struct {
+	TeamID       string `json:"team_id"`
+	TeamName     string `json:"team_name"`
+	ChannelID    string `json:"channel_id"`
+	ChannelName  string `json:"channel_name"`
+	Kind         string `json:"kind"`     // dm | mpim | channel | private
+	Priority     string `json:"priority"` // mention | dm | draft | unread
+	UnreadCount  int    `json:"unread_count"`
+	MentionCount int    `json:"mention_count"`
+	LatestTS     string `json:"latest_ts"`
+	ThreadTS     string `json:"thread_ts,omitempty"`
+	Author       string `json:"author,omitempty"`
+	Preview      string `json:"preview,omitempty"`
+	DraftText    string `json:"draft_text,omitempty"`
+	IsMuted      bool   `json:"is_muted"`
+}
+
+// Store wraps the local SQLite database.
+type Store struct {
+	db *sql.DB
+}
+
+// Open opens (or creates) the SQLite database with WAL mode and runs migrations.
+func Open(path string) (*Store, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)", path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the underlying database connection.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) migrate() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS workspaces (
+			team_id    TEXT PRIMARY KEY,
+			name       TEXT NOT NULL,
+			domain     TEXT NOT NULL DEFAULT '',
+			user_id    TEXT NOT NULL DEFAULT '',
+			user_name  TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS channels (
+			team_id       TEXT NOT NULL,
+			id            TEXT NOT NULL,
+			name          TEXT NOT NULL DEFAULT '',
+			kind          TEXT NOT NULL DEFAULT 'channel',
+			is_private    INTEGER NOT NULL DEFAULT 0,
+			is_member     INTEGER NOT NULL DEFAULT 1,
+			is_muted      INTEGER NOT NULL DEFAULT 0,
+			is_starred    INTEGER NOT NULL DEFAULT 0,
+			dm_user_id    TEXT NOT NULL DEFAULT '',
+			topic         TEXT NOT NULL DEFAULT '',
+			purpose       TEXT NOT NULL DEFAULT '',
+			last_read     TEXT NOT NULL DEFAULT '',
+			latest_ts     TEXT NOT NULL DEFAULT '',
+			unread_count  INTEGER NOT NULL DEFAULT 0,
+			mention_count INTEGER NOT NULL DEFAULT 0,
+			updated_at    INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (team_id, id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS users (
+			team_id      TEXT NOT NULL,
+			id           TEXT NOT NULL,
+			name         TEXT NOT NULL DEFAULT '',
+			real_name    TEXT NOT NULL DEFAULT '',
+			display_name TEXT NOT NULL DEFAULT '',
+			title        TEXT NOT NULL DEFAULT '',
+			status_text  TEXT NOT NULL DEFAULT '',
+			status_emoji TEXT NOT NULL DEFAULT '',
+			avatar_url   TEXT NOT NULL DEFAULT '',
+			is_bot       INTEGER NOT NULL DEFAULT 0,
+			deleted      INTEGER NOT NULL DEFAULT 0,
+			updated_at   INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (team_id, id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS messages (
+			team_id        TEXT NOT NULL,
+			channel_id     TEXT NOT NULL,
+			ts             TEXT NOT NULL,
+			thread_ts      TEXT NOT NULL DEFAULT '',
+			user_id        TEXT NOT NULL DEFAULT '',
+			bot_id         TEXT NOT NULL DEFAULT '',
+			username       TEXT NOT NULL DEFAULT '',
+			text           TEXT NOT NULL DEFAULT '',
+			subtype        TEXT NOT NULL DEFAULT '',
+			edited_ts      TEXT NOT NULL DEFAULT '',
+			reply_count    INTEGER NOT NULL DEFAULT 0,
+			latest_reply   TEXT NOT NULL DEFAULT '',
+			reactions_json TEXT NOT NULL DEFAULT '[]',
+			files_json     TEXT NOT NULL DEFAULT '[]',
+			created_at     INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (team_id, channel_id, ts)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_channel_ts ON messages(team_id, channel_id, ts DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(team_id, channel_id, thread_ts, ts);`,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+			team_id UNINDEXED,
+			channel_id UNINDEXED,
+			ts UNINDEXED,
+			text
+		);`,
+		`CREATE TABLE IF NOT EXISTS drafts (
+			id         INTEGER PRIMARY KEY AUTOINCREMENT,
+			team_id    TEXT NOT NULL,
+			channel_id TEXT NOT NULL,
+			thread_ts  TEXT NOT NULL DEFAULT '',
+			text       TEXT NOT NULL,
+			source     TEXT NOT NULL DEFAULT 'user',
+			created_at INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(team_id, channel_id, thread_ts)
+		);`,
+		`CREATE TABLE IF NOT EXISTS emojis (
+			team_id   TEXT NOT NULL,
+			name      TEXT NOT NULL,
+			url       TEXT NOT NULL DEFAULT '',
+			alias_for TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (team_id, name)
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate sqlite: %w", err)
+		}
+	}
+	// Idempotent column migrations for existing cache.db files.
+	for _, alter := range []string{
+		`ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';`,
+		`ALTER TABLE messages ADD COLUMN blocks_json TEXT NOT NULL DEFAULT '[]';`,
+	} {
+		_, _ = s.db.Exec(alter)
+	}
+	return nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// UpsertWorkspace inserts or updates a workspace record.
+func (s *Store) UpsertWorkspace(w Workspace) error {
+	if w.UpdatedAt == 0 {
+		w.UpdatedAt = time.Now().Unix()
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO workspaces(team_id, name, domain, user_id, user_name, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(team_id) DO UPDATE SET
+			name=excluded.name,
+			domain=excluded.domain,
+			user_id=excluded.user_id,
+			user_name=excluded.user_name,
+			updated_at=excluded.updated_at
+	`, w.TeamID, w.Name, w.Domain, w.UserID, w.UserName, w.UpdatedAt)
+	return err
+}
+
+// ListWorkspaces returns all cached workspaces.
+func (s *Store) ListWorkspaces() ([]Workspace, error) {
+	rows, err := s.db.Query(`SELECT team_id, name, domain, user_id, user_name, updated_at FROM workspaces ORDER BY name, team_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Workspace
+	for rows.Next() {
+		var w Workspace
+		if err := rows.Scan(&w.TeamID, &w.Name, &w.Domain, &w.UserID, &w.UserName, &w.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// UpsertUsers inserts or updates a batch of users in a transaction.
+func (s *Store) UpsertUsers(users []User) error {
+	if len(users) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`
+		INSERT INTO users(team_id, id, name, real_name, display_name, title, status_text, status_emoji, avatar_url, is_bot, deleted, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(team_id, id) DO UPDATE SET
+			name=excluded.name,
+			real_name=excluded.real_name,
+			display_name=excluded.display_name,
+			title=excluded.title,
+			status_text=excluded.status_text,
+			status_emoji=excluded.status_emoji,
+			avatar_url=excluded.avatar_url,
+			is_bot=excluded.is_bot,
+			deleted=excluded.deleted,
+			updated_at=excluded.updated_at
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now().Unix()
+	for _, u := range users {
+		ts := u.UpdatedAt
+		if ts == 0 {
+			ts = now
+		}
+		if _, err := stmt.Exec(u.TeamID, u.ID, u.Name, u.RealName, u.DisplayName, u.Title, u.StatusText, u.StatusEmoji, u.AvatarURL, boolToInt(u.IsBot), boolToInt(u.Deleted), ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetUser fetches one user by team and ID.
+func (s *Store) GetUser(teamID, userID string) (User, error) {
+	var u User
+	var isBot, deleted int
+	err := s.db.QueryRow(`
+		SELECT team_id, id, name, real_name, display_name, title, status_text, status_emoji, avatar_url, is_bot, deleted, updated_at
+		FROM users WHERE team_id = ? AND id = ?
+	`, teamID, userID).Scan(&u.TeamID, &u.ID, &u.Name, &u.RealName, &u.DisplayName, &u.Title, &u.StatusText, &u.StatusEmoji, &u.AvatarURL, &isBot, &deleted, &u.UpdatedAt)
+	if err != nil {
+		return User{}, err
+	}
+	u.IsBot = isBot != 0
+	u.Deleted = deleted != 0
+	return u, nil
+}
+
+// ListUsers returns all cached users for a workspace (or all workspaces if teamID == "").
+func (s *Store) ListUsers(teamID string) ([]User, error) {
+	query := `SELECT team_id, id, name, real_name, display_name, title, status_text, status_emoji, avatar_url, is_bot, deleted, updated_at FROM users`
+	var args []any
+	if teamID != "" {
+		query += ` WHERE team_id = ?`
+		args = append(args, teamID)
+	}
+	query += ` ORDER BY display_name, real_name, name`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		var u User
+		var isBot, deleted int
+		if err := rows.Scan(&u.TeamID, &u.ID, &u.Name, &u.RealName, &u.DisplayName, &u.Title, &u.StatusText, &u.StatusEmoji, &u.AvatarURL, &isBot, &deleted, &u.UpdatedAt); err != nil {
+			return nil, err
+		}
+		u.IsBot = isBot != 0
+		u.Deleted = deleted != 0
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// UpsertChannels inserts or updates a batch of channels in a transaction.
+func (s *Store) UpsertChannels(channels []Channel) error {
+	if len(channels) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`
+		INSERT INTO channels(team_id, id, name, kind, is_private, is_member, is_muted, is_starred, dm_user_id, topic, purpose, last_read, latest_ts, unread_count, mention_count, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(team_id, id) DO UPDATE SET
+			name=CASE WHEN excluded.name != '' THEN excluded.name ELSE channels.name END,
+			kind=excluded.kind,
+			is_private=excluded.is_private,
+			is_member=excluded.is_member,
+			is_muted=excluded.is_muted,
+			is_starred=excluded.is_starred,
+			dm_user_id=CASE WHEN excluded.dm_user_id != '' THEN excluded.dm_user_id ELSE channels.dm_user_id END,
+			topic=CASE WHEN excluded.topic != '' THEN excluded.topic ELSE channels.topic END,
+			purpose=CASE WHEN excluded.purpose != '' THEN excluded.purpose ELSE channels.purpose END,
+			last_read=CASE WHEN excluded.last_read != '' THEN excluded.last_read ELSE channels.last_read END,
+			latest_ts=CASE WHEN excluded.latest_ts > channels.latest_ts THEN excluded.latest_ts ELSE channels.latest_ts END,
+			unread_count=excluded.unread_count,
+			mention_count=excluded.mention_count,
+			updated_at=excluded.updated_at
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now().Unix()
+	for _, c := range channels {
+		ts := c.UpdatedAt
+		if ts == 0 {
+			ts = now
+		}
+		if _, err := stmt.Exec(c.TeamID, c.ID, c.Name, c.Kind, boolToInt(c.IsPrivate), boolToInt(c.IsMember), boolToInt(c.IsMuted), boolToInt(c.IsStarred), c.DMUserID, c.Topic, c.Purpose, c.LastRead, c.LatestTS, c.UnreadCount, c.MentionCount, ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// UpdateChannelCounts updates unread/mention counters and read cursor for a channel.
+func (s *Store) UpdateChannelCounts(teamID, channelID, lastRead, latestTS string, unread, mentions int) error {
+	_, err := s.db.Exec(`
+		UPDATE channels
+		SET last_read = CASE WHEN ? != '' THEN ? ELSE last_read END,
+		    latest_ts = CASE WHEN ? > latest_ts THEN ? ELSE latest_ts END,
+		    unread_count = ?,
+		    mention_count = ?,
+		    updated_at = ?
+		WHERE team_id = ? AND id = ?
+	`, lastRead, lastRead, latestTS, latestTS, unread, mentions, time.Now().Unix(), teamID, channelID)
+	return err
+}
+
+// MarkChannelRead clears unread & mention counters and updates last_read.
+func (s *Store) MarkChannelRead(teamID, channelID, ts string) error {
+	_, err := s.db.Exec(`
+		UPDATE channels
+		SET last_read = CASE WHEN ? != '' THEN ? ELSE latest_ts END,
+		    unread_count = 0,
+		    mention_count = 0,
+		    updated_at = ?
+		WHERE team_id = ? AND id = ?
+	`, ts, ts, time.Now().Unix(), teamID, channelID)
+	return err
+}
+
+// SetChannelMuted updates a channel's muted flag in SQLite.
+func (s *Store) SetChannelMuted(teamID, channelID string, muted bool) error {
+	_, err := s.db.Exec(`
+		UPDATE channels
+		SET is_muted = ?, updated_at = ?
+		WHERE team_id = ? AND id = ?
+	`, boolToInt(muted), time.Now().Unix(), teamID, channelID)
+	return err
+}
+
+// IncrementUnread increments unread (and optionally mention) counts when a live message arrives.
+func (s *Store) IncrementUnread(teamID, channelID, ts string, isMention bool) error {
+	mentionInc := 0
+	if isMention {
+		mentionInc = 1
+	}
+	_, err := s.db.Exec(`
+		UPDATE channels
+		SET latest_ts = CASE WHEN ? > latest_ts THEN ? ELSE latest_ts END,
+		    unread_count = unread_count + 1,
+		    mention_count = mention_count + ?,
+		    updated_at = ?
+		WHERE team_id = ? AND id = ?
+	`, ts, ts, mentionInc, time.Now().Unix(), teamID, channelID)
+	return err
+}
+
+// ListChannels returns channels enriched with DisplayName and TeamName.
+func (s *Store) ListChannels(teamID string) ([]Channel, error) {
+	query := `
+		SELECT c.team_id, c.id, c.name, c.kind, c.is_private, c.is_member, c.is_muted, c.is_starred,
+		       c.dm_user_id, c.topic, c.purpose, c.last_read, c.latest_ts, c.unread_count, c.mention_count, c.updated_at,
+		       COALESCE(w.name, ''), COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		FROM channels c
+		LEFT JOIN workspaces w ON w.team_id = c.team_id
+		LEFT JOIN users u ON u.team_id = c.team_id AND u.id = c.dm_user_id
+	`
+	var args []any
+	if teamID != "" {
+		query += ` WHERE c.team_id = ?`
+		args = append(args, teamID)
+	}
+	query += ` ORDER BY c.is_starred DESC, c.mention_count DESC, c.unread_count DESC, c.latest_ts DESC, c.name ASC`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Channel
+	for rows.Next() {
+		var c Channel
+		var isPriv, isMem, isMuted, isStar int
+		var uDisp, uReal, uName string
+		if err := rows.Scan(
+			&c.TeamID, &c.ID, &c.Name, &c.Kind, &isPriv, &isMem, &isMuted, &isStar,
+			&c.DMUserID, &c.Topic, &c.Purpose, &c.LastRead, &c.LatestTS, &c.UnreadCount, &c.MentionCount, &c.UpdatedAt,
+			&c.TeamName, &uDisp, &uReal, &uName,
+		); err != nil {
+			return nil, err
+		}
+		c.IsPrivate = isPriv != 0
+		c.IsMember = isMem != 0
+		c.IsMuted = isMuted != 0
+		c.IsStarred = isStar != 0
+		c.DisplayName = formatChannelDisplay(c, uDisp, uReal, uName)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func formatChannelDisplay(c Channel, uDisp, uReal, uName string) string {
+	switch c.Kind {
+	case "dm":
+		for _, cand := range []string{uDisp, uReal, uName, c.Name, c.DMUserID, c.ID} {
+			if cand != "" {
+				return "@" + strings.TrimPrefix(cand, "@")
+			}
+		}
+	case "mpim":
+		if c.Name != "" {
+			return c.Name
+		}
+		return c.ID
+	default:
+		if c.Name != "" {
+			return "#" + strings.TrimPrefix(c.Name, "#")
+		}
+	}
+	return c.ID
+}
+
+// ResolveChannel resolves a channel by ID, #name, @username, or display name.
+func (s *Store) ResolveChannel(teamID, query string) (Channel, error) {
+	chans, err := s.ListChannels(teamID)
+	if err != nil {
+		return Channel{}, err
+	}
+	q := strings.TrimSpace(query)
+	qLower := strings.ToLower(q)
+	qBare := strings.TrimLeft(qLower, "#@")
+
+	// 1. Exact ID match
+	for _, c := range chans {
+		if c.ID == q {
+			return c, nil
+		}
+	}
+	// 2. Exact name or display_name match
+	for _, c := range chans {
+		if strings.ToLower(c.Name) == qBare || strings.ToLower(c.DisplayName) == qLower || strings.TrimLeft(strings.ToLower(c.DisplayName), "#@") == qBare {
+			return c, nil
+		}
+	}
+	// 3. Substring match on display name
+	var matches []Channel
+	for _, c := range chans {
+		if strings.Contains(strings.ToLower(c.DisplayName), qBare) || strings.Contains(strings.ToLower(c.Name), qBare) {
+			matches = append(matches, c)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		names := make([]string, 0, len(matches))
+		for _, m := range matches {
+			names = append(names, fmt.Sprintf("%s (%s)", m.DisplayName, m.ID))
+		}
+		return Channel{}, fmt.Errorf("ambiguous channel %q; matches: %s", query, strings.Join(names, ", "))
+	}
+	return Channel{}, fmt.Errorf("channel %q not found", query)
+}
+
+// UpsertMessage inserts or updates a message and keeps messages_fts synchronized.
+func (s *Store) UpsertMessage(m Message) error {
+	if m.CreatedAt == 0 {
+		m.CreatedAt = time.Now().Unix()
+	}
+	reactJSON, _ := json.Marshal(m.Reactions)
+	if len(m.Reactions) == 0 {
+		reactJSON = []byte("[]")
+	}
+	filesJSON, _ := json.Marshal(m.Files)
+	if len(m.Files) == 0 {
+		filesJSON = []byte("[]")
+	}
+	attJSON, _ := json.Marshal(m.Attachments)
+	if len(m.Attachments) == 0 {
+		attJSON = []byte("[]")
+	}
+	blocksJSON, _ := json.Marshal(m.Blocks)
+	if len(m.Blocks) == 0 {
+		blocksJSON = []byte("[]")
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.Exec(`
+		INSERT INTO messages(team_id, channel_id, ts, thread_ts, user_id, bot_id, username, text, subtype, edited_ts, reply_count, latest_reply, reactions_json, files_json, attachments_json, blocks_json, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(team_id, channel_id, ts) DO UPDATE SET
+			thread_ts=CASE WHEN excluded.thread_ts != '' THEN excluded.thread_ts ELSE messages.thread_ts END,
+			user_id=CASE WHEN excluded.user_id != '' THEN excluded.user_id ELSE messages.user_id END,
+			username=CASE WHEN excluded.username != '' THEN excluded.username ELSE messages.username END,
+			text=excluded.text,
+			subtype=excluded.subtype,
+			edited_ts=CASE WHEN excluded.edited_ts != '' THEN excluded.edited_ts ELSE messages.edited_ts END,
+			reply_count=CASE WHEN excluded.reply_count > messages.reply_count THEN excluded.reply_count ELSE messages.reply_count END,
+			latest_reply=CASE WHEN excluded.latest_reply > messages.latest_reply THEN excluded.latest_reply ELSE messages.latest_reply END,
+			reactions_json=CASE WHEN excluded.reactions_json != '[]' THEN excluded.reactions_json ELSE messages.reactions_json END,
+			files_json=CASE WHEN excluded.files_json != '[]' THEN excluded.files_json ELSE messages.files_json END,
+			attachments_json=CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE messages.attachments_json END,
+			blocks_json=CASE WHEN excluded.blocks_json != '[]' THEN excluded.blocks_json ELSE messages.blocks_json END
+	`, m.TeamID, m.ChannelID, m.TS, m.ThreadTS, m.UserID, m.BotID, m.Username, m.Text, m.Subtype, m.EditedTS, m.ReplyCount, m.LatestReply, string(reactJSON), string(filesJSON), string(attJSON), string(blocksJSON), m.CreatedAt)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE team_id = ? AND channel_id = ? AND ts = ?`, m.TeamID, m.ChannelID, m.TS); err != nil {
+		return err
+	}
+	if strings.TrimSpace(m.Text) != "" {
+		if _, err := tx.Exec(`INSERT INTO messages_fts(team_id, channel_id, ts, text) VALUES(?, ?, ?, ?)`, m.TeamID, m.ChannelID, m.TS, m.Text); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteMessage deletes a message from cache and FTS index.
+func (s *Store) DeleteMessage(teamID, channelID, ts string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM messages WHERE team_id = ? AND channel_id = ? AND ts = ?`, teamID, channelID, ts); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE team_id = ? AND channel_id = ? AND ts = ?`, teamID, channelID, ts); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateReaction adds or removes a user's emoji reaction on a cached message.
+func (s *Store) UpdateReaction(teamID, channelID, ts, emoji, userID string, added bool) error {
+	var raw string
+	err := s.db.QueryRow(`SELECT reactions_json FROM messages WHERE team_id = ? AND channel_id = ? AND ts = ?`, teamID, channelID, ts).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var reactions []Reaction
+	_ = json.Unmarshal([]byte(raw), &reactions)
+
+	idx := -1
+	for i := range reactions {
+		if reactions[i].Name == emoji {
+			idx = i
+			break
+		}
+	}
+	if added {
+		if idx == -1 {
+			reactions = append(reactions, Reaction{Name: emoji, Count: 1, Users: []string{userID}})
+		} else {
+			found := false
+			for _, u := range reactions[idx].Users {
+				if u == userID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				reactions[idx].Users = append(reactions[idx].Users, userID)
+				reactions[idx].Count++
+			}
+		}
+	} else if idx != -1 {
+		filtered := reactions[idx].Users[:0]
+		for _, u := range reactions[idx].Users {
+			if u != userID {
+				filtered = append(filtered, u)
+			}
+		}
+		reactions[idx].Users = filtered
+		if reactions[idx].Count > 0 {
+			reactions[idx].Count--
+		}
+		if reactions[idx].Count == 0 {
+			reactions = append(reactions[:idx], reactions[idx+1:]...)
+		}
+	}
+
+	out, _ := json.Marshal(reactions)
+	_, err = s.db.Exec(`UPDATE messages SET reactions_json = ? WHERE team_id = ? AND channel_id = ? AND ts = ?`, string(out), teamID, channelID, ts)
+	return err
+}
+
+// ListMessages returns top-level messages (including broadcast replies) in chronological order.
+func (s *Store) ListMessages(teamID, channelID string, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`
+		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
+		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		FROM messages m
+		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
+		WHERE m.team_id = ? AND m.channel_id = ?
+		  AND (m.thread_ts = '' OR m.thread_ts = m.ts OR m.subtype = 'thread_broadcast')
+		ORDER BY m.ts DESC
+		LIMIT ?
+	`, teamID, channelID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	// Reverse to chronological order (oldest -> newest).
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, nil
+}
+
+// ListThreadReplies returns the parent message and all replies in chronological order.
+func (s *Store) ListThreadReplies(teamID, channelID, threadTS string, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.Query(`
+		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
+		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		FROM messages m
+		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
+		WHERE m.team_id = ? AND m.channel_id = ? AND (m.ts = ? OR m.thread_ts = ?)
+		ORDER BY m.ts ASC
+		LIMIT ?
+	`, teamID, channelID, threadTS, threadTS, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// SearchLocal runs a fast local SQLite FTS5 query across cached messages.
+func (s *Store) SearchLocal(teamID, query string, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	// Escape quotes for safe FTS5 phrase/prefix matching.
+	safe := strings.ReplaceAll(strings.TrimSpace(query), `"`, `""`)
+	if safe == "" {
+		return nil, nil
+	}
+	ftsQuery := `"` + safe + `"`
+
+	sqlStr := `
+		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
+		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		FROM messages_fts f
+		JOIN messages m ON m.team_id = f.team_id AND m.channel_id = f.channel_id AND m.ts = f.ts
+		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
+		WHERE messages_fts MATCH ?
+	`
+	args := []any{ftsQuery}
+	if teamID != "" {
+		sqlStr += ` AND m.team_id = ?`
+		args = append(args, teamID)
+	}
+	sqlStr += ` ORDER BY m.ts DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.Query(sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+func scanMessages(rows *sql.Rows) ([]Message, error) {
+	var out []Message
+	for rows.Next() {
+		var m Message
+		var reactRaw, filesRaw, attRaw, blocksRaw string
+		var uDisp, uReal, uName string
+		if err := rows.Scan(
+			&m.TeamID, &m.ChannelID, &m.TS, &m.ThreadTS, &m.UserID, &m.BotID, &m.Username, &m.Text, &m.Subtype,
+			&m.EditedTS, &m.ReplyCount, &m.LatestReply, &reactRaw, &filesRaw, &attRaw, &blocksRaw, &m.CreatedAt,
+			&uDisp, &uReal, &uName,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(reactRaw), &m.Reactions)
+		_ = json.Unmarshal([]byte(filesRaw), &m.Files)
+		_ = json.Unmarshal([]byte(attRaw), &m.Attachments)
+		_ = json.Unmarshal([]byte(blocksRaw), &m.Blocks)
+		for _, cand := range []string{uDisp, uReal, uName, m.Username, m.UserID, m.BotID} {
+			if cand != "" {
+				m.AuthorName = cand
+				break
+			}
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// UpsertDraft saves or updates a staged reply draft for a channel/thread.
+func (s *Store) UpsertDraft(d Draft) (Draft, error) {
+	now := time.Now().Unix()
+	if d.Source == "" {
+		d.Source = "user"
+	}
+	if d.CreatedAt == 0 {
+		d.CreatedAt = now
+	}
+	d.UpdatedAt = now
+	_, err := s.db.Exec(`
+		INSERT INTO drafts(team_id, channel_id, thread_ts, text, source, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(team_id, channel_id, thread_ts) DO UPDATE SET
+			text=excluded.text,
+			source=excluded.source,
+			updated_at=excluded.updated_at
+	`, d.TeamID, d.ChannelID, d.ThreadTS, d.Text, d.Source, d.CreatedAt, d.UpdatedAt)
+	if err != nil {
+		return Draft{}, err
+	}
+	return s.GetDraft(d.TeamID, d.ChannelID, d.ThreadTS)
+}
+
+// GetDraft fetches a single draft for a channel/thread.
+func (s *Store) GetDraft(teamID, channelID, threadTS string) (Draft, error) {
+	var d Draft
+	err := s.db.QueryRow(`
+		SELECT id, team_id, channel_id, thread_ts, text, source, created_at, updated_at
+		FROM drafts WHERE team_id = ? AND channel_id = ? AND thread_ts = ?
+	`, teamID, channelID, threadTS).Scan(&d.ID, &d.TeamID, &d.ChannelID, &d.ThreadTS, &d.Text, &d.Source, &d.CreatedAt, &d.UpdatedAt)
+	return d, err
+}
+
+// ListDrafts returns all staged drafts sorted by newest first.
+func (s *Store) ListDrafts(teamID string) ([]Draft, error) {
+	q := `SELECT id, team_id, channel_id, thread_ts, text, source, created_at, updated_at FROM drafts`
+	var args []any
+	if teamID != "" {
+		q += ` WHERE team_id = ?`
+		args = append(args, teamID)
+	}
+	q += ` ORDER BY updated_at DESC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Draft
+	for rows.Next() {
+		var d Draft
+		if err := rows.Scan(&d.ID, &d.TeamID, &d.ChannelID, &d.ThreadTS, &d.Text, &d.Source, &d.CreatedAt, &d.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// DeleteDraft deletes a draft once sent or discarded.
+func (s *Store) DeleteDraft(teamID, channelID, threadTS string) error {
+	_, err := s.db.Exec(`DELETE FROM drafts WHERE team_id = ? AND channel_id = ? AND thread_ts = ?`, teamID, channelID, threadTS)
+	return err
+}
+
+// UpsertEmojis replaces/merges custom workspace emojis into SQLite.
+func (s *Store) UpsertEmojis(emojis []CustomEmoji) error {
+	if len(emojis) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`
+		INSERT INTO emojis(team_id, name, url, alias_for)
+		VALUES(?, ?, ?, ?)
+		ON CONFLICT(team_id, name) DO UPDATE SET
+			url=excluded.url,
+			alias_for=excluded.alias_for
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, e := range emojis {
+		if _, err := stmt.Exec(e.TeamID, e.Name, e.URL, e.AliasFor); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListEmojis returns cached custom workspace emojis.
+func (s *Store) ListEmojis(teamID string) ([]CustomEmoji, error) {
+	q := `SELECT team_id, name, url, alias_for FROM emojis`
+	var args []any
+	if teamID != "" {
+		q += ` WHERE team_id = ?`
+		args = append(args, teamID)
+	}
+	q += ` ORDER BY name ASC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CustomEmoji
+	for rows.Next() {
+		var e CustomEmoji
+		if err := rows.Scan(&e.TeamID, &e.Name, &e.URL, &e.AliasFor); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// Inbox returns prioritized items needing attention: mentions > unread DMs > staged drafts > unread channels.
+func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
+	chans, err := s.ListChannels(teamID)
+	if err != nil {
+		return nil, err
+	}
+	drafts, err := s.ListDrafts(teamID)
+	if err != nil {
+		return nil, err
+	}
+	draftByChan := make(map[string]Draft, len(drafts))
+	for _, d := range drafts {
+		key := d.TeamID + "/" + d.ChannelID
+		if _, exists := draftByChan[key]; !exists {
+			draftByChan[key] = d
+		}
+	}
+
+	var items []InboxItem
+	for _, c := range chans {
+		d, hasDraft := draftByChan[c.TeamID+"/"+c.ID]
+		if c.UnreadCount == 0 && c.MentionCount == 0 && !hasDraft {
+			continue
+		}
+		if c.IsMuted && !includeMuted && c.MentionCount == 0 && !hasDraft {
+			continue
+		}
+
+		priority := "unread"
+		switch {
+		case c.MentionCount > 0:
+			priority = "mention"
+		case c.Kind == "dm" || c.Kind == "mpim":
+			priority = "dm"
+		case hasDraft:
+			priority = "draft"
+		}
+
+		var author, preview, threadTS string
+		msgs, _ := s.ListMessages(c.TeamID, c.ID, 1)
+		if len(msgs) > 0 {
+			last := msgs[len(msgs)-1]
+			author = last.AuthorName
+			preview = singleLinePreview(last.Text, 120)
+			threadTS = last.ThreadTS
+		}
+		if hasDraft && d.ThreadTS != "" {
+			threadTS = d.ThreadTS
+		}
+
+		items = append(items, InboxItem{
+			TeamID:       c.TeamID,
+			TeamName:     c.TeamName,
+			ChannelID:    c.ID,
+			ChannelName:  c.DisplayName,
+			Kind:         c.Kind,
+			Priority:     priority,
+			UnreadCount:  c.UnreadCount,
+			MentionCount: c.MentionCount,
+			LatestTS:     c.LatestTS,
+			ThreadTS:     threadTS,
+			Author:       author,
+			Preview:      preview,
+			DraftText:    d.Text,
+			IsMuted:      c.IsMuted,
+		})
+	}
+
+	rank := map[string]int{"mention": 0, "dm": 1, "draft": 2, "unread": 3}
+	sort.Slice(items, func(i, j int) bool {
+		if rank[items[i].Priority] != rank[items[j].Priority] {
+			return rank[items[i].Priority] < rank[items[j].Priority]
+		}
+		return items[i].LatestTS > items[j].LatestTS
+	})
+	return items, nil
+}
+
+func singleLinePreview(text string, maxLen int) string {
+	s := strings.Join(strings.Fields(text), " ")
+	runes := []rune(s)
+	if len(runes) > maxLen {
+		return string(runes[:maxLen-1]) + "…"
+	}
+	return s
+}

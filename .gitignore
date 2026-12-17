@@ -1,0 +1,19 @@
+# Binaries
+/slack-rex
+/bin/
+*.exe
+*.test
+*.out
+
+# Local state & credentials
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.pid
+credentials.json
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
