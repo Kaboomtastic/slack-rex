@@ -111,6 +111,35 @@ func (d *Daemon) Run(ctx context.Context) error {
 		go d.runUpdateChecker(runCtx)
 	}
 
+	// Optional cloud snapshot sync (iCloud Drive, Google Drive, Dropbox, or custom folder).
+	if d.cfg.CloudSyncDir != "" {
+		snapPath := filepath.Join(d.cfg.CloudSyncDir, "cache-snapshot.db")
+		if stats, err := d.store.ImportSnapshot(snapPath); err == nil {
+			if stats.Messages > 0 || stats.Drafts > 0 {
+				log.Printf("daemon: merged cloud snapshot (%d msgs, %d drafts) from %s", stats.Messages, stats.Drafts, snapPath)
+			}
+		}
+		interval := time.Duration(d.cfg.CloudSyncIntervalM) * time.Minute
+		if interval < time.Minute {
+			interval = 15 * time.Minute
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					_ = d.store.SnapshotTo(snapPath)
+					return
+				case <-ticker.C:
+					if err := d.store.SnapshotTo(snapPath); err != nil {
+						log.Printf("daemon: cloud snapshot failed: %v", err)
+					}
+				}
+			}
+		}()
+	}
+
 	log.Printf("slack-rex daemon %s listening on %s (%d workspace(s))", version.Version, d.paths.SocketPath, len(credsList))
 	return d.rpcServer.Serve(runCtx)
 }
@@ -592,6 +621,35 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			}()
 		}
 		return map[string]bool{"ok": true}, nil
+
+	case "cloud_sync":
+		var p struct {
+			Action string `json:"action"` // push | pull
+			Dir    string `json:"dir,omitempty"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		syncDir := p.Dir
+		if syncDir == "" {
+			syncDir = d.cfg.CloudSyncDir
+		}
+		if syncDir == "" {
+			return nil, errors.New("cloud sync directory is not configured; run `slack-rex cloud setup --icloud|--gdrive|--dir <path>`")
+		}
+		snapPath := filepath.Join(syncDir, "cache-snapshot.db")
+		switch p.Action {
+		case "pull":
+			stats, err := d.store.ImportSnapshot(snapPath)
+			if err != nil {
+				return nil, err
+			}
+			d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed"})
+			return map[string]any{"path": snapPath, "imported": stats}, nil
+		default:
+			if err := d.store.SnapshotTo(snapPath); err != nil {
+				return nil, err
+			}
+			return map[string]any{"path": snapPath, "ok": true}, nil
+		}
 
 	case "workspaces":
 		return d.store.ListWorkspaces()

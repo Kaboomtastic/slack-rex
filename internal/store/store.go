@@ -602,6 +602,35 @@ func (s *Store) IncrementUnread(teamID, channelID, ts string, isMention bool) er
 
 // ListChannels returns channels enriched with DisplayName and TeamName.
 func (s *Store) ListChannels(teamID string) ([]Channel, error) {
+	// Load user handle lookup map & workspace self-user map for readable MPIM ("group DM") names.
+	usersByTeamHandle := make(map[string]map[string]User)
+	selfHandleByTeam := make(map[string]string)
+	if wsList, err := s.ListWorkspaces(); err == nil {
+		for _, w := range wsList {
+			if w.UserName != "" {
+				selfHandleByTeam[w.TeamID] = strings.ToLower(w.UserName)
+			}
+		}
+	}
+	if allUsers, err := s.ListUsers(teamID); err == nil {
+		for _, u := range allUsers {
+			m := usersByTeamHandle[u.TeamID]
+			if m == nil {
+				m = make(map[string]User)
+				usersByTeamHandle[u.TeamID] = m
+			}
+			if u.Name != "" {
+				m[strings.ToLower(u.Name)] = u
+			}
+			if u.DisplayName != "" {
+				lh := strings.ToLower(u.DisplayName)
+				if _, exists := m[lh]; !exists {
+					m[lh] = u
+				}
+			}
+		}
+	}
+
 	query := `
 		SELECT c.team_id, c.id, c.name, c.kind, c.is_private, c.is_member, c.is_muted, c.is_starred,
 		       c.dm_user_id, c.topic, c.purpose, c.last_read, c.latest_ts, c.unread_count, c.mention_count, c.updated_at,
@@ -637,21 +666,35 @@ func (s *Store) ListChannels(teamID string) ([]Channel, error) {
 		c.IsMember = isMem != 0
 		c.IsMuted = isMuted != 0
 		c.IsStarred = isStar != 0
-		c.DisplayName = formatChannelDisplay(c, uDisp, uReal, uName)
+		c.DisplayName = formatChannelDisplay(c, uDisp, uReal, uName, selfHandleByTeam[c.TeamID], usersByTeamHandle[c.TeamID])
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
-func formatChannelDisplay(c Channel, uDisp, uReal, uName string) string {
+func formatChannelDisplay(c Channel, uDisp, uReal, uName, selfHandle string, byHandle map[string]User) string {
 	switch c.Kind {
 	case "dm":
-		for _, cand := range []string{uDisp, uReal, uName, c.Name, c.DMUserID, c.ID} {
+		for _, cand := range []string{uDisp, uReal, uName} {
+			if cand != "" {
+				return "@" + strings.TrimPrefix(cand, "@")
+			}
+		}
+		switch strings.ToUpper(c.DMUserID) {
+		case "USLACKBOT":
+			return "@Slackbot"
+		case "USLACK":
+			return "@Slack"
+		}
+		for _, cand := range []string{c.Name, c.DMUserID, c.ID} {
 			if cand != "" {
 				return "@" + strings.TrimPrefix(cand, "@")
 			}
 		}
 	case "mpim":
+		if readable := formatMPIMDisplay(c.Name, c.Purpose, selfHandle, byHandle); readable != "" {
+			return readable
+		}
 		if c.Name != "" {
 			return c.Name
 		}
@@ -662,6 +705,83 @@ func formatChannelDisplay(c Channel, uDisp, uReal, uName string) string {
 		}
 	}
 	return c.ID
+}
+
+// formatMPIMDisplay turns raw Slack group-DM slugs like "mpdm-alice--bob--carol-1"
+// into concise, human-readable participant lists like "Alice, Carol" (omitting self).
+func formatMPIMDisplay(name, purpose, selfHandle string, byHandle map[string]User) string {
+	var handles []string
+	if strings.HasPrefix(name, "mpdm-") {
+		body := strings.TrimPrefix(name, "mpdm-")
+		// Strip trailing numeric discriminator (e.g. "-1", "-2").
+		if idx := strings.LastIndexByte(body, '-'); idx > 0 {
+			allDigits := true
+			for _, r := range body[idx+1:] {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits && idx+1 < len(body) {
+				body = body[:idx]
+			}
+		}
+		for _, part := range strings.Split(body, "--") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				handles = append(handles, part)
+			}
+		}
+	}
+	// Fallback: Slack often populates Purpose with "Group messaging with: @alice @bob @carol".
+	if len(handles) == 0 && strings.Contains(purpose, "@") {
+		for _, field := range strings.Fields(purpose) {
+			if strings.HasPrefix(field, "@") {
+				h := strings.TrimRight(strings.TrimPrefix(field, "@"), ",.;:")
+				if h != "" {
+					handles = append(handles, h)
+				}
+			}
+		}
+	}
+	if len(handles) == 0 {
+		return ""
+	}
+
+	resolveShort := func(handle string) string {
+		lh := strings.ToLower(handle)
+		if u, ok := byHandle[lh]; ok {
+			best := u.BestName()
+			if best != "" {
+				// Use first name for multi-word real names so group DMs stay readable in narrow sidebars.
+				if fields := strings.Fields(best); len(fields) >= 2 && len(best) > 12 {
+					return fields[0]
+				}
+				return best
+			}
+		}
+		// Clean up handle like "jane.doe" -> "Jane" or "alice" -> "Alice".
+		clean := strings.SplitN(handle, ".", 2)[0]
+		if len(clean) > 0 {
+			return strings.ToUpper(clean[:1]) + clean[1:]
+		}
+		return handle
+	}
+
+	var names []string
+	var fallbackNames []string
+	for _, h := range handles {
+		resolved := resolveShort(h)
+		fallbackNames = append(fallbackNames, resolved)
+		if selfHandle != "" && strings.EqualFold(h, selfHandle) {
+			continue
+		}
+		names = append(names, resolved)
+	}
+	if len(names) == 0 {
+		names = fallbackNames
+	}
+	return strings.Join(names, ", ")
 }
 
 // ResolveChannel resolves a channel by ID, #name, @username, or display name.

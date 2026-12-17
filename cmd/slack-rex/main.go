@@ -86,6 +86,8 @@ func main() {
 		runRexInstall(args)
 	case "service":
 		runService(paths, args)
+	case "cloud":
+		runCloud(paths, args)
 	case "update":
 		runUpdate(paths, args)
 	case "version", "-v", "--version":
@@ -109,6 +111,7 @@ Core:
   auth          Add or refresh a Slack workspace (xoxc token + xoxd cookie)
   daemon        Run the persistent multi-workspace Slack sync daemon
   service       Manage OS background daemon (launchd on macOS / systemd --user on Linux)
+  cloud         Sync compacted SQLite cache snapshots to iCloud Drive, Google Drive, or a folder
   update        Check for and install the latest GitHub Release (with live daemon restart)
   version       Print build version and commit
   tui           Launch the Bubble Tea Slack TUI (supports --channel / --thread pop-out mode)
@@ -1097,5 +1100,131 @@ func runUpdate(paths config.Paths, args []string) {
 	fmt.Printf("Updated slack-rex %s -> %s (%s)\n", res.CurrentVersion, res.LatestVersion, res.BinaryPath)
 	if restarted != "" {
 		fmt.Printf("Restarted %s service — open Rex TUI sessions will reconnect automatically.\n", restarted)
+	}
+}
+
+func runCloud(paths config.Paths, args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: slack-rex cloud <setup|push|pull|status> [flags]")
+		os.Exit(2)
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "setup":
+		fs := flag.NewFlagSet("cloud setup", flag.ExitOnError)
+		useICloud := fs.Bool("icloud", false, "Sync snapshots to iCloud Drive (macOS)")
+		useGDrive := fs.Bool("gdrive", false, "Sync snapshots to Google Drive (macOS)")
+		customDir := fs.String("dir", "", "Sync snapshots to a custom folder (Dropbox, Syncthing, NAS, etc.)")
+		intervalM := fs.Int("interval", 15, "Snapshot interval in minutes")
+		disable := fs.Bool("disable", false, "Disable cloud snapshot sync")
+		_ = fs.Parse(subArgs)
+
+		cfg, err := config.Load(paths.ConfigPath)
+		if err != nil {
+			fatal(err)
+		}
+		if *disable {
+			cfg.CloudSyncDir = ""
+			if err := config.Save(paths.ConfigPath, cfg); err != nil {
+				fatal(err)
+			}
+			fmt.Println("Disabled cloud snapshot sync.")
+			return
+		}
+
+		dir := strings.TrimSpace(*customDir)
+		switch {
+		case *useICloud:
+			d, ok := config.DetectICloudDir()
+			if !ok {
+				fatal(fmt.Errorf("iCloud Drive folder not found; pass --dir <path> explicitly"))
+			}
+			dir = d
+		case *useGDrive:
+			d, ok := config.DetectGoogleDriveDir()
+			if !ok {
+				fatal(fmt.Errorf("Google Drive folder not found under ~/Library/CloudStorage; pass --dir <path> explicitly"))
+			}
+			dir = d
+		}
+		if dir == "" {
+			fatal(fmt.Errorf("specify --icloud, --gdrive, --dir <path>, or --disable"))
+		}
+		if strings.HasPrefix(dir, "~/") {
+			if home, herr := os.UserHomeDir(); herr == nil {
+				dir = filepath.Join(home, dir[2:])
+			}
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			fatal(err)
+		}
+		cfg.CloudSyncDir = dir
+		if *intervalM > 0 {
+			cfg.CloudSyncIntervalM = *intervalM
+		}
+		if err := config.Save(paths.ConfigPath, cfg); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("Configured safe SQLite snapshot sync -> %s (every %dm)\n", dir, cfg.CloudSyncIntervalM)
+		fmt.Println("Note: credentials stay in macOS Keychain and are never written to cloud storage.")
+		// Perform an initial snapshot right away.
+		cl := rpc.NewClient(paths.SocketPath)
+		var res map[string]any
+		if err := cl.Call(context.Background(), "cloud_sync", map[string]string{"action": "push", "dir": dir}, &res); err == nil {
+			fmt.Printf("Saved initial snapshot: %v\n", res["path"])
+		}
+		if info, serr := service.Status(); serr == nil && info.Installed {
+			_ = service.Restart()
+		}
+
+	case "push", "pull":
+		fs := flag.NewFlagSet("cloud "+sub, flag.ExitOnError)
+		customDir := fs.String("dir", "", "Override configured cloud sync folder")
+		_ = fs.Parse(subArgs)
+
+		cl := rpc.NewClient(paths.SocketPath)
+		var res map[string]any
+		if err := cl.Call(context.Background(), "cloud_sync", map[string]string{"action": sub, "dir": *customDir}, &res); err != nil {
+			fatal(err)
+		}
+		if sub == "push" {
+			fmt.Printf("Saved compacted snapshot to %v\n", res["path"])
+		} else {
+			fmt.Printf("Merged snapshot from %v (%v)\n", res["path"], res["imported"])
+		}
+
+	case "status":
+		cfg, err := config.Load(paths.ConfigPath)
+		if err != nil {
+			fatal(err)
+		}
+		if cfg.CloudSyncDir == "" {
+			fmt.Println("Cloud snapshot sync: disabled")
+			if d, ok := config.DetectICloudDir(); ok {
+				fmt.Printf("  Detected iCloud Drive: %s (enable with `slack-rex cloud setup --icloud`)\n", d)
+			}
+			if d, ok := config.DetectGoogleDriveDir(); ok {
+				fmt.Printf("  Detected Google Drive: %s (enable with `slack-rex cloud setup --gdrive`)\n", d)
+			}
+			return
+		}
+		interval := cfg.CloudSyncIntervalM
+		if interval <= 0 {
+			interval = 15
+		}
+		snapPath := filepath.Join(cfg.CloudSyncDir, "cache-snapshot.db")
+		fmt.Printf("Cloud snapshot sync: enabled (every %dm)\n", interval)
+		fmt.Printf("  Folder:   %s\n", cfg.CloudSyncDir)
+		if info, err := os.Stat(snapPath); err == nil {
+			fmt.Printf("  Snapshot: %s (%d KB, updated %s)\n", snapPath, info.Size()/1024, info.ModTime().Format(time.RFC3339))
+		} else {
+			fmt.Printf("  Snapshot: not created yet (run `slack-rex cloud push`)\n")
+		}
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown cloud command %q (expected setup, push, pull, status)\n", sub)
+		os.Exit(2)
 	}
 }
