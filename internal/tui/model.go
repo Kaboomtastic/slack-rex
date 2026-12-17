@@ -999,7 +999,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.waitNextEventCmd())
 		ev := msg.ev
 		switch ev.Type {
-		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available":
+		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available", "users_changed":
 			cmds = append(cmds, m.loadBootstrapCmd())
 		case "message", "message_changed", "message_deleted", "reaction":
 			if m.activeChan != nil && ev.ChannelID == m.activeChan.ID {

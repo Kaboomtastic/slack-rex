@@ -161,3 +161,56 @@ func TestBotAvatarExtractionAndDownloadAuthScoping(t *testing.T) {
 		t.Fatalf("must NOT send Slack auth headers to external CDN avatars.slack-edge.com")
 	}
 }
+
+func TestExternalUserProfileAndGetUserInfo(t *testing.T) {
+	// External Slack Connect message with inline user_profile.
+	var extRaw rawMessage
+	if err := json.Unmarshal([]byte(`{
+		"ts": "1700.3",
+		"user": "U09EXTUSER",
+		"text": "Hello from partner workspace",
+		"user_profile": {
+			"display_name": "Jordan Partner",
+			"real_name": "Jordan Lee",
+			"image_72": "https://avatars.slack-edge.com/jordan_72.png"
+		}
+	}`), &extRaw); err != nil {
+		t.Fatalf("unmarshal extRaw: %v", err)
+	}
+	extMsg := convertRawMessage("T1", "C1", extRaw)
+	if extMsg.Username != "Jordan Partner" || extMsg.AvatarURL != "https://avatars.slack-edge.com/jordan_72.png" {
+		t.Fatalf("unexpected extMsg: %+v", extMsg)
+	}
+
+	// users.info lookup for external user.
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/users.info" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"user": map[string]any{
+					"id":        "W09EXT999",
+					"name":      "sam.ext",
+					"real_name": "Sam External",
+					"profile": map[string]any{
+						"display_name": "Sam (Partner)",
+						"image_72":     "https://avatars.slack-edge.com/sam_72.png",
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	cl := NewClient("T1", "xoxc-test", "xoxd-cookie")
+	cl.SetBaseURL("https://mock.slack.test")
+	cl.SetHTTPClient(&http.Client{Transport: handlerRoundTripper{h: h}})
+	cl.minGap = 0
+
+	u, err := cl.GetUserInfo(context.Background(), "W09EXT999")
+	if err != nil {
+		t.Fatalf("GetUserInfo: %v", err)
+	}
+	if u.TeamID != "T1" || u.ID != "W09EXT999" || u.DisplayName != "Sam (Partner)" || u.AvatarURL != "https://avatars.slack-edge.com/sam_72.png" {
+		t.Fatalf("unexpected GetUserInfo user: %+v", u)
+	}
+}

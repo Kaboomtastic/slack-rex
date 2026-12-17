@@ -449,6 +449,57 @@ func (s *Store) ListUsers(teamID string) ([]User, error) {
 	return out, rows.Err()
 }
 
+// MissingUserIDs returns the subset of ids not present in the users table for teamID.
+func (s *Store) MissingUserIDs(teamID string, ids []string) ([]string, error) {
+	if teamID == "" || len(ids) == 0 {
+		return nil, nil
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(unique))
+	args := make([]any, 0, len(unique)+1)
+	args = append(args, teamID)
+	for i, id := range unique {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	q := fmt.Sprintf(`SELECT id FROM users WHERE team_id = ? AND id IN (%s)`, strings.Join(placeholders, ","))
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	present := make(map[string]bool, len(unique))
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		present[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var missing []string
+	for _, id := range unique {
+		if !present[id] {
+			missing = append(missing, id)
+		}
+	}
+	return missing, nil
+}
+
 // UpsertChannels inserts or updates a batch of channels in a transaction.
 func (s *Store) UpsertChannels(channels []Channel) error {
 	if len(channels) == 0 {

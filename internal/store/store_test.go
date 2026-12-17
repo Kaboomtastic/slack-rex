@@ -129,4 +129,12 @@ func TestMessageAvatarURLPersistenceAndFallback(t *testing.T) {
 	if msgs[1].AvatarURL != "https://avatars.slack-edge.com/github_72.png" {
 		t.Fatalf("bot message AvatarURL = %q, want github_72.png", msgs[1].AvatarURL)
 	}
+
+	missing, err := st.MissingUserIDs("T1", []string{"U1", "U_EXT1", "U_EXT1", "W_EXT2"})
+	if err != nil {
+		t.Fatalf("MissingUserIDs: %v", err)
+	}
+	if len(missing) != 2 || missing[0] != "U_EXT1" || missing[1] != "W_EXT2" {
+		t.Fatalf("unexpected MissingUserIDs: %v", missing)
+	}
 }

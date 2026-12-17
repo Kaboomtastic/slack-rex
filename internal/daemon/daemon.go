@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +49,7 @@ type Daemon struct {
 	mu            sync.RWMutex
 	workspaces    map[string]*workspaceRuntime
 	markQueue     map[string]*pendingMark
+	missingUsers  map[string]time.Time
 	latestVersion string
 	updateURL     string
 	stopFn        context.CancelFunc
@@ -56,12 +58,13 @@ type Daemon struct {
 // New constructs a Daemon ready to Run.
 func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.Store) *Daemon {
 	d := &Daemon{
-		paths:      paths,
-		cfg:        cfg,
-		authStore:  authStore,
-		store:      st,
-		workspaces: make(map[string]*workspaceRuntime),
-		markQueue:  make(map[string]*pendingMark),
+		paths:        paths,
+		cfg:          cfg,
+		authStore:    authStore,
+		store:        st,
+		workspaces:   make(map[string]*workspaceRuntime),
+		markQueue:    make(map[string]*pendingMark),
+		missingUsers: make(map[string]time.Time),
 	}
 	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
 	return d
@@ -226,6 +229,17 @@ func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
 		_ = d.store.UpsertUsers(users)
 	}
 
+	// Hydrate external Slack Connect DM partners not included in users.list.
+	var dmUserIDs []string
+	for _, ch := range boot.Channels {
+		if ch.DMUserID != "" {
+			dmUserIDs = append(dmUserIDs, ch.DMUserID)
+		}
+	}
+	if len(dmUserIDs) > 0 {
+		d.hydrateMissingUsers(ctx, rt.creds.TeamID, dmUserIDs)
+	}
+
 	// Hydrate custom workspace emojis & aliases.
 	if emojis, err := rt.client.ListEmojis(ctx); err == nil && len(emojis) > 0 {
 		_ = d.store.UpsertEmojis(emojis)
@@ -313,6 +327,16 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 			return
 		}
 		_ = d.store.UpsertMessage(*ev.Message)
+		if ids := collectUserIDsFromMessages([]store.Message{*ev.Message}); len(ids) > 0 {
+			teamID, chID, msgTS := ev.TeamID, ev.ChannelID, ev.TS
+			go func() {
+				hctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if d.hydrateMissingUsers(hctx, teamID, ids) {
+					d.rpcServer.Broadcast(rpc.Event{Type: "message_changed", TeamID: teamID, ChannelID: chID, TS: msgTS})
+				}
+			}()
+		}
 
 		selfID := d.selfUserID(ev.TeamID)
 		if ev.UserID != "" && ev.UserID != selfID {
@@ -391,6 +415,116 @@ func containsMention(text, selfUserID string) bool {
 		return true
 	}
 	return false
+}
+
+var (
+	reMentionUserID = regexp.MustCompile(`<@([UW][A-Z0-9]+)(?:\|[^>]+)?>`)
+	reBlockUserID   = regexp.MustCompile(`"user_id"\s*:\s*"([UW][A-Z0-9]+)"`)
+)
+
+func isSlackUserID(id string) bool {
+	if len(id) < 4 {
+		return false
+	}
+	if id[0] != 'U' && id[0] != 'W' {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func collectUserIDsFromMessages(msgs []store.Message) []string {
+	var ids []string
+	seen := make(map[string]bool)
+	add := func(id string) {
+		if isSlackUserID(id) && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for _, m := range msgs {
+		add(m.UserID)
+		for _, sub := range reMentionUserID.FindAllStringSubmatch(m.Text, -1) {
+			if len(sub) > 1 {
+				add(sub[1])
+			}
+		}
+		for _, b := range m.Blocks {
+			for _, sub := range reBlockUserID.FindAllStringSubmatch(string(b), -1) {
+				if len(sub) > 1 {
+					add(sub[1])
+				}
+			}
+		}
+	}
+	return ids
+}
+
+// hydrateMissingUsers fetches any user IDs (e.g. Slack Connect external users) missing from
+// the local users table via Slack's users.info API, caching them in SQLite.
+func (d *Daemon) hydrateMissingUsers(ctx context.Context, teamID string, rawIDs []string) bool {
+	if teamID == "" || len(rawIDs) == 0 {
+		return false
+	}
+	missing, err := d.store.MissingUserIDs(teamID, rawIDs)
+	if err != nil || len(missing) == 0 {
+		return false
+	}
+	rt, err := d.getRuntime(teamID)
+	if err != nil {
+		return false
+	}
+
+	now := time.Now()
+	d.mu.RLock()
+	var toFetch []string
+	for _, uid := range missing {
+		if !isSlackUserID(uid) {
+			continue
+		}
+		key := teamID + "/" + uid
+		if exp, ok := d.missingUsers[key]; ok && now.Before(exp) {
+			continue
+		}
+		toFetch = append(toFetch, uid)
+		if len(toFetch) >= 15 {
+			break
+		}
+	}
+	d.mu.RUnlock()
+	if len(toFetch) == 0 {
+		return false
+	}
+
+	var resolved []store.User
+	for _, uid := range toFetch {
+		uctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		u, uerr := rt.client.GetUserInfo(uctx, uid)
+		cancel()
+		if uerr != nil {
+			if errors.Is(uerr, slack.ErrAuthExpired) {
+				break
+			}
+			d.mu.Lock()
+			d.missingUsers[teamID+"/"+uid] = time.Now().Add(30 * time.Minute)
+			d.mu.Unlock()
+			continue
+		}
+		resolved = append(resolved, u)
+	}
+	if len(resolved) == 0 {
+		return false
+	}
+	if err := d.store.UpsertUsers(resolved); err != nil {
+		return false
+	}
+	d.rpcServer.Broadcast(rpc.Event{Type: "users_changed", TeamID: teamID})
+	return true
 }
 
 func (d *Daemon) getRuntime(teamID string) (*workspaceRuntime, error) {
@@ -509,6 +643,9 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 				}
 			}
 		}
+		if d.hydrateMissingUsers(ctx, ch.TeamID, collectUserIDsFromMessages(msgs)) {
+			msgs, _ = d.store.ListMessages(ch.TeamID, ch.ID, limit)
+		}
 		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
 
 	case "thread":
@@ -533,6 +670,9 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 					msgs, _ = d.store.ListThreadReplies(ch.TeamID, ch.ID, p.ThreadTS, 200)
 				}
 			}
+		}
+		if d.hydrateMissingUsers(ctx, ch.TeamID, collectUserIDsFromMessages(msgs)) {
+			msgs, _ = d.store.ListThreadReplies(ch.TeamID, ch.ID, p.ThreadTS, 200)
 		}
 		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
 
