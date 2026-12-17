@@ -142,22 +142,22 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 
 func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 	var envelope struct {
-		Type        string          `json:"type"`
-		Subtype     string          `json:"subtype"`
-		Channel     string          `json:"channel"`
-		TS          string          `json:"ts"`
-		ThreadTS    string          `json:"thread_ts"`
-		User        string `json:"user"`
-		BotID       string `json:"bot_id"`
-		Username    string `json:"username"`
-		BotProfile  *struct {
+		Type       string `json:"type"`
+		Subtype    string `json:"subtype"`
+		Channel    string `json:"channel"`
+		TS         string `json:"ts"`
+		ThreadTS   string `json:"thread_ts"`
+		User       string `json:"user"`
+		BotID      string `json:"bot_id"`
+		Username   string `json:"username"`
+		BotProfile *struct {
 			Name string `json:"name"`
 		} `json:"bot_profile"`
-		Text        string                 `json:"text"`
-		Reaction    string                 `json:"reaction"`
-		DeletedTS   string                 `json:"deleted_ts"`
-		Message     json.RawMessage        `json:"message"`
-		Item        struct {
+		Text      string          `json:"text"`
+		Reaction  string          `json:"reaction"`
+		DeletedTS string          `json:"deleted_ts"`
+		Message   json.RawMessage `json:"message"`
+		Item      struct {
 			Type    string `json:"type"`
 			Channel string `json:"channel"`
 			TS      string `json:"ts"`

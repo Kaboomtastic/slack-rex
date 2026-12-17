@@ -362,17 +362,17 @@ func renderActionElement(raw json.RawMessage, styles *themeStyles) string {
 }
 
 type richTextElem struct {
-	Type     string          `json:"type"`
-	Text     string          `json:"text"`
-	URL      string          `json:"url"`
-	Name     string          `json:"name"`
-	SkinTone int             `json:"skin_tone"`
-	UserID   string          `json:"user_id"`
-	ChanID   string          `json:"channel_id"`
-	Range    string          `json:"range"` // here | channel | everyone
-	Style    *richTextStyle  `json:"style"`
-	ListType string          `json:"style_list"` // handled via raw unmarshal below
-	Indent   int             `json:"indent"`
+	Type     string            `json:"type"`
+	Text     string            `json:"text"`
+	URL      string            `json:"url"`
+	Name     string            `json:"name"`
+	SkinTone int               `json:"skin_tone"`
+	UserID   string            `json:"user_id"`
+	ChanID   string            `json:"channel_id"`
+	Range    string            `json:"range"` // here | channel | everyone
+	Style    *richTextStyle    `json:"style"`
+	ListType string            `json:"style_list"` // handled via raw unmarshal below
+	Indent   int               `json:"indent"`
 	Elements []json.RawMessage `json:"elements"`
 }
 

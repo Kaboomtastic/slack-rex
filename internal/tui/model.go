@@ -196,8 +196,8 @@ type Model struct {
 	inbox       []store.InboxItem
 	draftsByKey map[string]store.Draft
 
-	sidebarRows []sidebarRow
-	sidebarIdx  int // index into selectable channels in sidebarRows
+	sidebarRows          []sidebarRow
+	sidebarIdx           int // index into selectable channels in sidebarRows
 	activeChan           *store.Channel
 	messages             []store.Message
 	msgIdx               int
@@ -218,10 +218,10 @@ type Model struct {
 	editingTS            string
 	pendingFiles         []string
 
-	inlineImages     map[string]*inlineImageState
-	emojiImgLoading  map[string]bool
-	nextImageID      uint32
-	refreshedChans   map[string]bool
+	inlineImages    map[string]*inlineImageState
+	emojiImgLoading map[string]bool
+	nextImageID     uint32
+	refreshedChans  map[string]bool
 
 	composer       textarea.Model
 	modalInput     textinput.Model
@@ -298,19 +298,19 @@ func NewModel(opts Options) *Model {
 	}
 
 	m := &Model{
-		opts:         opts,
-		client:       rpc.NewClient(opts.SocketPath),
-		styles:       defaultStyles(),
-		ctx:          ctx,
-		cancel:       cancel,
-		popoutMode:   popout,
-		sidebarShown: !popout,
-		unreadsOnly:  true, // Focus on unread DMs & channels by default; press `u` to toggle All
-		focus:        initialFocus,
-		activeTeam:   opts.TeamID,
-		channelByID:  make(map[string]store.Channel),
-		userByID:     make(map[string]store.User),
-		draftsByKey:  make(map[string]store.Draft),
+		opts:            opts,
+		client:          rpc.NewClient(opts.SocketPath),
+		styles:          defaultStyles(),
+		ctx:             ctx,
+		cancel:          cancel,
+		popoutMode:      popout,
+		sidebarShown:    !popout,
+		unreadsOnly:     true, // Focus on unread DMs & channels by default; press `u` to toggle All
+		focus:           initialFocus,
+		activeTeam:      opts.TeamID,
+		channelByID:     make(map[string]store.Channel),
+		userByID:        make(map[string]store.User),
+		draftsByKey:     make(map[string]store.Draft),
 		inlineImages:    make(map[string]*inlineImageState),
 		emojiImgLoading: make(map[string]bool),
 		nextImageID:     100,
@@ -322,9 +322,9 @@ func NewModel(opts Options) *Model {
 		timelineThreadY: make(map[int]int),
 		threadHitY:      make(map[int]int),
 		composer:        ta,
-		modalInput:   mi,
-		emojiCatalog: BuildEmojiCatalog(nil),
-		statusLine:   "Connecting to slack-rex daemon…",
+		modalInput:      mi,
+		emojiCatalog:    BuildEmojiCatalog(nil),
+		statusLine:      "Connecting to slack-rex daemon…",
 	}
 	// Route all OSC 7501 emissions into pendingESC so Bubble Tea's renderer stays 100% synchronized.
 	m.tracker = rex.NewStatusTracker(&m.pendingESC)

@@ -512,14 +512,14 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 }
 
 type rawMessage struct {
-	Type        string `json:"type"`
-	Subtype     string `json:"subtype"`
-	TS          string `json:"ts"`
-	ThreadTS    string `json:"thread_ts"`
-	User        string `json:"user"`
-	BotID       string `json:"bot_id"`
-	Username    string `json:"username"`
-	BotProfile  *struct {
+	Type       string `json:"type"`
+	Subtype    string `json:"subtype"`
+	TS         string `json:"ts"`
+	ThreadTS   string `json:"thread_ts"`
+	User       string `json:"user"`
+	BotID      string `json:"bot_id"`
+	Username   string `json:"username"`
+	BotProfile *struct {
 		Name string `json:"name"`
 	} `json:"bot_profile"`
 	Text        string `json:"text"`

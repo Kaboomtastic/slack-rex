@@ -3,6 +3,7 @@
 > **Never open Electron Slack again.**  
 > A fast, single-binary, multi-workspace Slack client & AI-agent bridge built natively for **[Rex](https://www.superlogical.com/rex)** (and works in Ghostty, Kitty, and any modern terminal).
 
+[![CI](https://github.com/kvkenyon/slack-rex/actions/workflows/ci.yml/badge.svg)](https://github.com/kvkenyon/slack-rex/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![Bubble Tea v2](https://img.shields.io/badge/Bubble%20Tea-v2%20%2B%20Ultraviolet-FF69B4)](https://charm.land)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -178,10 +179,10 @@ See [docs/agent-skill.md](docs/agent-skill.md) for a ready-to-drop agent skill s
 
 ## Contributing
 
-Issues, PRs, and terminal compatibility reports are very welcome! Run the full test suite locally (no network or Slack credentials required):
+Issues, PRs, and terminal compatibility reports are very welcome! Please target the **`develop`** branch for all pull requests — see [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide.
 
 ```sh
-go vet ./... && go test -count=1 ./...
+gofmt -w . && go vet ./... && go test -race -count=1 ./...
 ```
 
 ## License

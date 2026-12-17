@@ -436,4 +436,3 @@ var slackEmojis = map[string]string{
 	"thumbsup_all": "👍", "heavy_check": "✔️", "checkmark": "✅", "green_check": "✅",
 	"red_x": "❌", "thread": "🧵", "spools": "🧵", "yarn": "🧶",
 }
-
