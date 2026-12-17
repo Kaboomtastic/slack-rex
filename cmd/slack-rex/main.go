@@ -894,6 +894,7 @@ func runRexInstall(args []string) {
 	fmt.Printf("    },\n")
 	fmt.Printf("  })\n\n")
 	fmt.Println("Default shortcuts:")
+	fmt.Println("  Alt+Cmd+L  Open or jump to dedicated Slack session in Rex")
 	fmt.Println("  Alt+Cmd+S  Slack Inbox & Quick Reply (rex.ui.pick -> rex.ui.input)")
 	fmt.Println("  Alt+Cmd+M  Send to any channel/DM")
 	fmt.Println("  Alt+Cmd+K  Open floating Slack TUI overlay")

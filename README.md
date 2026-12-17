@@ -134,10 +134,11 @@ Open TUI sessions automatically reconnect when the daemon restarts (and you can 
 
 | Shortcut | Action |
 |---|---|
+| `Alt+Cmd+L` | **Open Slack Session** — jump to your dedicated `Slack` session in Rex (or create it if closed) |
 | `Alt+Cmd+S` | **Triage & Quick Reply** — pick an unread DM/mention in `rex.ui.pick`, reply immediately in `rex.ui.input` |
 | `Alt+Cmd+K` | **Floating Slack** — summon/toggle a floating Slack overlay pane |
 | `Alt+Cmd+O` | **Quick Jump** — pick any channel/DM and pop it out as a focused pane |
-| `Alt+Cmd+M` | **Mark Read** — clear unreads from the Command Palette |
+| `Alt+Cmd+M` | **Send Message** — pick any channel/DM and send from the Command Palette |
 
 ---
 
