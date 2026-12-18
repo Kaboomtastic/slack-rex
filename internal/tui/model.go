@@ -597,7 +597,7 @@ func (m *Model) rebuildSidebarRows() {
 
 	for _, c := range m.channels {
 		_, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]
-		isUnread := (c.UnreadCount > 0 && !c.IsMuted) || c.MentionCount > 0
+		isUnread := !c.IsMuted && (c.UnreadCount > 0 || c.MentionCount > 0)
 
 		if m.unreadsOnly {
 			if !isUnread && !hasDraft {
@@ -705,7 +705,7 @@ func (m *Model) unreadChannelCount() int {
 	n := 0
 	for _, c := range m.channels {
 		_, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]
-		if (c.UnreadCount > 0 && !c.IsMuted) || c.MentionCount > 0 || hasDraft {
+		if (!c.IsMuted && (c.UnreadCount > 0 || c.MentionCount > 0)) || hasDraft {
 			n++
 		}
 	}
@@ -1612,8 +1612,36 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.loadBootstrapCmd()
 	case "m":
-		if m.activeChan != nil {
-			ch := *m.activeChan
+		var target *store.Channel
+		if m.focus == focusSidebar {
+			target = m.selectedSidebarChannel()
+		}
+		if target == nil {
+			if m.activeChan != nil && (m.activeChan.UnreadCount > 0 || m.activeChan.MentionCount > 0 || !m.unreadsOnly) {
+				target = m.activeChan
+			} else if sel := m.selectedSidebarChannel(); sel != nil {
+				target = sel
+			} else {
+				target = m.activeChan
+			}
+		}
+		if target != nil {
+			ch := *target
+			// Optimistically clear unread/mention counts so rapid `m`, `m`, `m` triage in the sidebar works instantaneously.
+			for i := range m.channels {
+				if m.channels[i].TeamID == ch.TeamID && m.channels[i].ID == ch.ID {
+					m.channels[i].UnreadCount = 0
+					m.channels[i].MentionCount = 0
+					m.channelByID[ch.ID] = m.channels[i]
+					break
+				}
+			}
+			if m.activeChan != nil && m.activeChan.ID == ch.ID {
+				m.activeChan.UnreadCount = 0
+				m.activeChan.MentionCount = 0
+			}
+			m.rebuildSidebarRows()
+			m.statusLine = "Marked " + ch.DisplayName + " read"
 			return m, func() tea.Msg {
 				err := m.client.Call(m.ctx, "mark_read", rpc.MarkReadParams{TeamID: ch.TeamID, Channel: ch.ID, Immediate: true}, nil)
 				return actionResultMsg{status: "Marked " + ch.DisplayName + " read", err: err, reInbox: true}
@@ -1634,9 +1662,19 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if !nextMuted {
 				verb = "Unmuted"
 			}
+			// Optimistically update mute state so the channel disappears from Unreads immediately.
+			for i := range m.channels {
+				if m.channels[i].TeamID == ch.TeamID && m.channels[i].ID == ch.ID {
+					m.channels[i].IsMuted = nextMuted
+					m.channelByID[ch.ID] = m.channels[i]
+					break
+				}
+			}
 			if m.activeChan != nil && m.activeChan.ID == ch.ID {
 				m.activeChan.IsMuted = nextMuted
 			}
+			m.rebuildSidebarRows()
+			m.statusLine = verb + " " + ch.DisplayName
 			return m, func() tea.Msg {
 				err := m.client.Call(m.ctx, "mute", rpc.MuteParams{TeamID: ch.TeamID, Channel: ch.ID, Muted: nextMuted}, nil)
 				return actionResultMsg{status: verb + " " + ch.DisplayName, err: err, reInbox: true}

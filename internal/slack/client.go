@@ -220,9 +220,14 @@ type userBootRaw struct {
 		ID    string `json:"id"`
 		Name  string `json:"name"`
 		Prefs struct {
-			MutedChannels string `json:"muted_channels"`
+			MutedChannels         string `json:"muted_channels"`
+			AllNotificationsPrefs string `json:"all_notifications_prefs"`
 		} `json:"prefs"`
 	} `json:"self"`
+	Prefs struct {
+		MutedChannels         string `json:"muted_channels"`
+		AllNotificationsPrefs string `json:"all_notifications_prefs"`
+	} `json:"prefs"`
 	Team struct {
 		ID     string `json:"id"`
 		Name   string `json:"name"`
@@ -277,9 +282,13 @@ func (c *Client) Boot(ctx context.Context) (BootData, error) {
 			teamID = c.teamID
 		}
 		muted := make(map[string]bool)
-		for _, id := range strings.Split(raw.Self.Prefs.MutedChannels, ",") {
-			if id = strings.TrimSpace(id); id != "" {
-				muted[id] = true
+		parseMutedPrefs(raw.Self.Prefs.MutedChannels, raw.Self.Prefs.AllNotificationsPrefs, muted)
+		parseMutedPrefs(raw.Prefs.MutedChannels, raw.Prefs.AllNotificationsPrefs, muted)
+		if len(muted) == 0 {
+			if prefMuted, perr := c.GetMutedChannels(ctx); perr == nil {
+				for id := range prefMuted {
+					muted[id] = true
+				}
 			}
 		}
 		starred := make(map[string]bool)
@@ -318,6 +327,13 @@ func (c *Client) Boot(ctx context.Context) (BootData, error) {
 	chans, cerr := c.ListConversations(ctx)
 	if cerr != nil {
 		return BootData{}, cerr
+	}
+	if prefMuted, perr := c.GetMutedChannels(ctx); perr == nil && len(prefMuted) > 0 {
+		for i := range chans {
+			if prefMuted[chans[i].ID] {
+				chans[i].IsMuted = true
+			}
+		}
 	}
 	return BootData{
 		Workspace: store.Workspace{
@@ -831,36 +847,69 @@ func (c *Client) MarkConversation(ctx context.Context, channelID, ts string) err
 	}, nil)
 }
 
-// SetChannelMuted mutes or unmutes a channel in Slack via users.prefs.get + users.prefs.set.
-func (c *Client) SetChannelMuted(ctx context.Context, channelID string, muted bool) error {
+func parseMutedPrefs(mutedCSV, allNotifJSON string, dst map[string]bool) {
+	for _, id := range strings.Split(mutedCSV, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			dst[id] = true
+		}
+	}
+	if strings.TrimSpace(allNotifJSON) != "" {
+		var parsed struct {
+			Channels map[string]struct {
+				Muted bool `json:"muted"`
+			} `json:"channels"`
+		}
+		if err := json.Unmarshal([]byte(allNotifJSON), &parsed); err == nil {
+			for id, ch := range parsed.Channels {
+				if ch.Muted && strings.TrimSpace(id) != "" {
+					dst[strings.TrimSpace(id)] = true
+				}
+			}
+		}
+	}
+}
+
+// GetMutedChannels fetches the user's muted channel IDs from Slack via users.prefs.get.
+func (c *Client) GetMutedChannels(ctx context.Context) (map[string]bool, error) {
 	var prefsResp struct {
 		Prefs struct {
-			MutedChannels string `json:"muted_channels"`
+			MutedChannels         string `json:"muted_channels"`
+			AllNotificationsPrefs string `json:"all_notifications_prefs"`
 		} `json:"prefs"`
 	}
 	if err := c.postForm(ctx, "users.prefs.get", nil, &prefsResp); err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool)
+	parseMutedPrefs(prefsResp.Prefs.MutedChannels, prefsResp.Prefs.AllNotificationsPrefs, out)
+	return out, nil
+}
+
+// SetChannelMuted mutes or unmutes a channel in Slack via users.prefs.get + users.prefs.set.
+func (c *Client) SetChannelMuted(ctx context.Context, channelID string, muted bool) error {
+	existingMap, err := c.GetMutedChannels(ctx)
+	if err != nil {
 		return err
 	}
-	existing := strings.Split(prefsResp.Prefs.MutedChannels, ",")
-	seen := make(map[string]bool, len(existing)+1)
-	var updated []string
-	for _, id := range existing {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			continue
-		}
-		if id == channelID && !muted {
-			continue
-		}
-		seen[id] = true
+	if muted {
+		existingMap[channelID] = true
+	} else {
+		delete(existingMap, channelID)
+	}
+	updated := make([]string, 0, len(existingMap))
+	for id := range existingMap {
 		updated = append(updated, id)
 	}
-	if muted && !seen[channelID] {
-		updated = append(updated, channelID)
+	csvVal := strings.Join(updated, ",")
+	prefsJSON, _ := json.Marshal(map[string]string{"muted_channels": csvVal})
+	if err := c.postForm(ctx, "users.prefs.set", url.Values{
+		"prefs": {string(prefsJSON)},
+	}, nil); err == nil {
+		return nil
 	}
 	return c.postForm(ctx, "users.prefs.set", url.Values{
 		"name":  {"muted_channels"},
-		"value": {strings.Join(updated, ",")},
+		"value": {csvVal},
 	}, nil)
 }
 

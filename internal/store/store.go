@@ -1255,7 +1255,7 @@ func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
 		if c.UnreadCount == 0 && c.MentionCount == 0 && !hasDraft {
 			continue
 		}
-		if c.IsMuted && !includeMuted && c.MentionCount == 0 && !hasDraft {
+		if c.IsMuted && !includeMuted && !hasDraft {
 			continue
 		}
 

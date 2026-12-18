@@ -324,3 +324,41 @@ func TestSenderAvatarDecodingAndPlacement(t *testing.T) {
 		t.Fatalf("expected 0 images while modal is open, got %d", len(vModal.Images))
 	}
 }
+
+func TestSidebarRapidMarkReadAndMuteHidesUnreads(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m.unreadsOnly = true
+	m.channels = []store.Channel{
+		{TeamID: "T1", ID: "C1", DisplayName: "#alerts", Kind: "channel", UnreadCount: 3, MentionCount: 2},
+		{TeamID: "T1", ID: "C2", DisplayName: "#dev", Kind: "channel", UnreadCount: 2},
+		{TeamID: "T1", ID: "C3", DisplayName: "#general", Kind: "channel", UnreadCount: 1},
+	}
+	active := m.channels[0]
+	m.activeChan = &active
+	m.focus = focusSidebar
+	m.rebuildSidebarRows()
+
+	if got := m.unreadChannelCount(); got != 3 {
+		t.Fatalf("initial unreadChannelCount = %d, want 3", got)
+	}
+
+	// Muting #alerts (even with MentionCount > 0) must immediately hide it from Unreads.
+	m.Update(tea.KeyPressMsg{Code: 'M', Text: "M"})
+	if got := m.unreadChannelCount(); got != 2 {
+		t.Fatalf("after muting #alerts, unreadChannelCount = %d, want 2", got)
+	}
+	if sel := m.selectedSidebarChannel(); sel == nil || sel.ID != "C2" {
+		t.Fatalf("expected cursor on next unread C2, got %+v", sel)
+	}
+
+	// Pressing 'm' twice in a row without pressing Enter must mark C2 then C3 read cleanly.
+	m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	if got := m.unreadChannelCount(); got != 1 {
+		t.Fatalf("after first m, unreadChannelCount = %d, want 1", got)
+	}
+	m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	if got := m.unreadChannelCount(); got != 0 {
+		t.Fatalf("after second m, unreadChannelCount = %d, want 0", got)
+	}
+}
